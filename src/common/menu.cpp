@@ -62,7 +62,7 @@ const char* const kAmbientOcclusionNames[] = {"OFF", "SSAO", "GTAO", "RTAO"};
 const char* const kShadowFilterNames[] = {"SHARP (DEFAULT)", "SOFT", "PCSS", "RAY TRACED", "RAY TRACED ULTRA"};
 const char* const kOceanReflectionNames[] = {"XBOX 360 (DEFAULT)", "ORIGINAL XBOX"};
 constexpr app::Renderer kRenderers[] = {app::Renderer::D3D12, app::Renderer::D3D11};
-const char* const kRendererNames[] = {"DIRECT3D 12", "DIRECT3D 11"};
+const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
