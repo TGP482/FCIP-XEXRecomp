@@ -1464,6 +1464,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     // anti latency rides on frame generation, which this renderer lacks
     latency::Enable(false);
     SetDrawsMotion(true);
+    d3d::ShaderArchiveFor(ShaderTarget::Spirv);
     LOGR("Vulkan: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
     return true;

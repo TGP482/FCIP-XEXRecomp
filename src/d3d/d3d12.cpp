@@ -2270,10 +2270,11 @@ Listed BuildListed(const ListedPipeline& e, const std::vector<uint32_t>& vs_code
     return g_d3d12->MakeListed(k, {vs.data(), vs.size()}, ps_bytes) ? Listed::Made : Listed::Cached;
 }
 
-// Direct3D 11's: the entry's variants into its shader cache, its state objects left to a first draw as they cost the
-// driver nothing. Entries only Direct3D 12 draws (ray tracing, the sampler heap, global illumination) are left out
-Listed ListedDxbc(const ListedPipeline& e, const std::vector<uint32_t>& vs_code,
-                  const std::vector<uint32_t>* ps_code) {
+// Direct3D 11's and Vulkan's: the entry's variants into target's shader cache, their pipelines left to a first draw,
+// which the driver's own cache then makes fast. Entries only Direct3D 12 draws (ray tracing, the sampler heap, global
+// illumination) are left out
+Listed ListedCompiled(const ListedPipeline& e, const std::vector<uint32_t>& vs_code,
+                      const std::vector<uint32_t>* ps_code, ShaderTarget target) {
     const uint8_t* f = e.ps_opt.tex_flags;
     bool d3d12 = e.vs_opt.sampler_heap || e.ps_opt.sampler_heap || e.key.stream_out || f[fcip::kDepthOut] ||
                  f[fcip::kShadowOut] == fcip::kShadowTraced || f[fcip::kRayCoarseOut] || f[fcip::kAlbedoOut];
@@ -2282,11 +2283,11 @@ Listed ListedDxbc(const ListedPipeline& e, const std::vector<uint32_t>& vs_code,
     auto compile = [&](ShaderStage stage, const std::vector<uint32_t>& code, const ShaderOptions& opt) {
         ShaderInfo info;
         const wchar_t* profile = nullptr;
-        std::string hlsl = VariantHlsl(stage, code.data(), code.size(), opt, info, profile, ShaderTarget::Dxbc);
-        std::vector<uint8_t> dxbc;
-        if (FindHlsl(hlsl, profile, dxbc, ShaderTarget::Dxbc)) return true;
+        std::string hlsl = VariantHlsl(stage, code.data(), code.size(), opt, info, profile, target);
+        std::vector<uint8_t> bytes;
+        if (FindHlsl(hlsl, profile, bytes, target)) return true;
         made = true;
-        return CompileHlsl(hlsl, profile, dxbc, ShaderTarget::Dxbc);
+        return CompileHlsl(hlsl, profile, bytes, target);
     };
     bool ok = compile(ShaderStage::Vertex, vs_code, e.vs_opt);
     if (ps_code) ok = compile(ShaderStage::Pixel, *ps_code, e.ps_opt) && ok;
@@ -6525,9 +6526,8 @@ Listed BuildListedPipeline(size_t i, ShaderTarget target) {
     const std::vector<uint32_t>* ps_code = e.ps_shader ? d3d::ArchiveCode(e.ps_shader) : nullptr;
     // a shader not in shaders.dat, compiled by the game at runtime
     if (!vs_code || (e.ps_shader && !ps_code)) return Listed::Missing;
-    if (target == ShaderTarget::Dxbc) return ListedDxbc(e, *vs_code, ps_code);
     if (target == ShaderTarget::Dxil) return BuildListed(e, *vs_code, ps_code);
-    return Listed::Skipped;
+    return ListedCompiled(e, *vs_code, ps_code, target);
 }
 
 void NoteResolve(uint32_t base) {
