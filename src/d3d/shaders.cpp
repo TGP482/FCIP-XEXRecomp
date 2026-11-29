@@ -1412,7 +1412,7 @@ void CommitAlu() {
         if (SamplerSlot(i) == i) s += F("SamplerState s%u : register(%s);\n", i, Slot('s', i).c_str());
     }
     if (sun_maps_) {
-        std::string slot = Slot('t', fcip::kSunFirstSlot);
+        std::string slot = Spirv() ? F("t%u, space2", fcip::kSunSpirvBinding) : Slot('t', fcip::kSunFirstSlot);
         s += F("Texture2D<float4> t_sun[%u] : register(%s);\n", fcip::kSunMaps, slot.c_str());
     }
     if (sun_soft_ || ray_slots_) s += kPixelTurnPrelude;

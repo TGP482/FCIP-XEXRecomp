@@ -37,6 +37,7 @@ constexpr uint32_t kShadowOut = 24;
 enum : uint8_t { kShadowCascades = 1, kShadowTraced = 2 };
 constexpr uint32_t kSunCountBits = 3;
 constexpr uint32_t kSunFirstSlot = 27;  // the pixel shader views the sharper maps are bound to, through 30
+constexpr uint32_t kSunSpirvBinding = 40;  // Vulkan's, past every texture: an array takes one binding there
 
 // the sun maps as the renderer reads them: receivers fetch the far one with kSunFetch, distance is its radius over the
 // stock one

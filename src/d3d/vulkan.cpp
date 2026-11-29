@@ -87,6 +87,13 @@ constexpr VkFormat kSmaaEdgeFormat = VK_FORMAT_R8G8_UNORM;
 constexpr VkFormat kSmaaWeightFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kMotionFormat = VK_FORMAT_R16G16_SFLOAT;
 constexpr VkFormat kUpscaledFormat = VK_FORMAT_R16G16B16A16_SFLOAT;  // TAA's history
+constexpr VkFormat kAoFormat = VK_FORMAT_R16G16_SFLOAT;  // occlusion, view distance
+
+// kViewHlsl's passes over hlsl, as FullPass takes them: [1] reads a multisampled depth
+std::array<std::string, 2> ViewPasses(const std::string& hlsl) {
+    std::string passes = kViewHlsl + hlsl;
+    return {passes, "#define MS 1\n" + passes};
+}
 constexpr uint64_t kSceneTarget = 1ull << 62;  // targets_ key bit of a target in the camera's pass, before TAA
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -995,6 +1002,14 @@ private:
     void ResolveTemporal(Target& scene, Target& out);
     void DrawUpscaled(PassSrc src, uint32_t taps, Target& out);
     bool DrawSharpened(PassSrc src, Target& scene, Target& out);
+
+    // shadow maps, the sun's cascades and ambient occlusion
+    bool ShadowWidth(uint32_t width) const { return shadow_maps_.Width(width, presents_); }
+    void KeepShadowTarget(const Target& t) { shadow_maps_.Drew(t.key, t.width); }
+    void DropIdleShadowMaps();
+    Resolved* SunMap(uint32_t base);
+    bool SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt);
+    void Occlusion(const State& s, const OcclusionArgs& a);
     bool UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, uint32_t& count, uint32_t& min, uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
     void UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
@@ -1170,6 +1185,10 @@ private:
         uint64_t last = 0;  // the present the history was last written for
     } taa_;
     float jitter_[2] = {};  // the scene's offset in its pixels
+    ShadowMaps shadow_maps_;
+    Resolved* sun_[fcip::kSunMaps] = {};  // the sharper sun maps the draw's pixel shader reads
+    SunPick sun_pick_;
+    PassTarget ao_[2];  // raw, then blurred across
     Image smaa_area_;
     Image smaa_search_;
 
@@ -1274,7 +1293,7 @@ private:
     }
     // each stage's last views and samplers, the set written for them used again while they hold
     struct StageSet {
-        VkImageView views[kPsTextures] = {};
+        VkImageView views[kPsTextures + fcip::kSunMaps] = {};
         VkSampler samplers[kPsTextures] = {};
         VkDescriptorSet set = VK_NULL_HANDLE;
         uint64_t frame = ~0ull;
@@ -1345,6 +1364,7 @@ VulkanBackend::~VulkanBackend() {
         DestroyBuffer(cpu_staging_);
         for (PassTarget* t : {&out_[0], &out_[1], &smaa_[0], &smaa_[1], &smaa_[2]}) DestroyImage(t->img);
         for (PassTarget* t : {&motion_.drawn, &motion_.done, &taa_.history[0], &taa_.history[1]}) DestroyImage(t->img);
+        for (PassTarget* t : {&ao_[0], &ao_[1]}) DestroyImage(t->img);
         DestroyImage(smaa_area_);
         DestroyImage(smaa_search_);
         for (auto& [key, p] : full_passes_) vkDestroyPipeline(device_, p, nullptr);
@@ -1564,6 +1584,9 @@ bool VulkanBackend::CreateLayouts() {
         for (uint32_t i = 0; i < slots; i++) {
             b.push_back({i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, flag, nullptr});
             b.push_back({kSpirvSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, flag, nullptr});
+        }
+        if (stage == 1) {
+            b.push_back({fcip::kSunSpirvBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, fcip::kSunMaps, flag, nullptr});
         }
         if (!make(draw_layouts_[1 + stage])) return false;
     }
@@ -3088,7 +3111,7 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
                                             uint32_t slots) {
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     uint32_t used = std::min<uint32_t>(uint32_t(info.textures.size()), slots);
-    VkImageView views[kPsTextures] = {};
+    VkImageView views[kPsTextures + fcip::kSunMaps] = {};
     VkSampler samplers[kPsTextures] = {};
     for (uint32_t i = 0; i < slots; i++) {
         views[i] = dummy_[0].view;
@@ -3104,19 +3127,28 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
     }
+    // the sharper sun maps the cascades read over the far one, an array of their own
+    for (uint32_t i = 0; i < fcip::kSunMaps && side == 1; i++) {
+        Image* sun = sun_[i] ? &sun_[i]->img : nullptr;
+        if (sun) Transition(*sun, kReadOnly);
+        views[kPsTextures + i] = sun ? View(*sun, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle) : dummy_[0].view;
+    }
     StageSet& last = stage_sets_[side];
     bool same = last.set && last.frame == frame_ && std::memcmp(last.views, views, sizeof(views)) == 0 &&
                 std::memcmp(last.samplers, samplers, sizeof(samplers)) == 0;
     if (same) return last.set;
     VkDescriptorSet set = NewSet(draw_layouts_[1 + side]);
     if (!set) return VK_NULL_HANDLE;
-    VkDescriptorImageInfo images[kPsTextures];
+    VkDescriptorImageInfo images[kPsTextures + fcip::kSunMaps];
     VkDescriptorImageInfo sampler_infos[kPsTextures];
     for (uint32_t i = 0; i < slots; i++) {
         images[i] = {VK_NULL_HANDLE, views[i], kReadOnly};
         sampler_infos[i] = {samplers[i], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     }
-    VkWriteDescriptorSet w[2] = {};
+    for (uint32_t i = kPsTextures; i < kPsTextures + fcip::kSunMaps; i++) {
+        images[i] = {VK_NULL_HANDLE, views[i], kReadOnly};
+    }
+    VkWriteDescriptorSet w[3] = {};
     for (VkWriteDescriptorSet& x : w) {
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstSet = set;
@@ -3128,7 +3160,11 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
     w[1].dstBinding = kSpirvSamplerBinding;
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     w[1].pImageInfo = sampler_infos;
-    vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+    w[2].dstBinding = fcip::kSunSpirvBinding;
+    w[2].descriptorCount = fcip::kSunMaps;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[2].pImageInfo = images + kPsTextures;
+    vkUpdateDescriptorSets(device_, side == 1 ? 3 : 2, w, 0, nullptr);
     std::memcpy(last.views, views, sizeof(views));
     std::memcpy(last.samplers, samplers, sizeof(samplers));
     last.set = set;
@@ -3531,7 +3567,9 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         ReadFetch(s, s.ps->info.textures[i].fetch, fetch);
         return FindResolved(xenos::DecodeTextureFetch(fetch), s.ps->info.textures[i]);
     };
-    bool ocean = s.ps && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
+    std::fill(std::begin(sun_), std::end(sun_), nullptr);
+    bool sun = s.ps && SunCascade(s, s.ps->info, ps_opt);
+    bool ocean = s.ps && !sun && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
                  PickOceanReflection(s.ps->info, resolve, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
@@ -3588,6 +3626,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     TitleDrawConstants(s, bound.w, bound.h, bound.scale, c);
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
+    if (sun) SunConstants(sun_pick_, c.ext);
     if (ocean) {
         c.ext[0] = ocean_.amount;
         c.ext[1] = ocean_.pivot;
@@ -3626,6 +3665,10 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(binds_.index_offset, index_offset_) || buffer_changed) {
         vkCmdBindIndexBuffer(cmd, index_buffer_, index_offset_, VK_INDEX_TYPE_UINT32);
     }
+    if (bound.ds && ShadowWidth(bound.ds->width)) {
+        KeepShadowTarget(*bound.ds);
+        if (bound.rt) KeepShadowTarget(*bound.rt);
+    }
     uint32_t query = BeginCountedDraw();
     vkCmdDrawIndexed(cmd, count, 1, 0, a.base_vertex, 0);
     EndCountedDraw(query);
@@ -3656,6 +3699,10 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
 void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                           const Rect* rect) {
+    if (flags & kClearOcclusion) {
+        if (rect) Occlusion(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
     if (flags & (kClearBlur | kClearBlurEnd)) {
         blur_ = (flags & kClearBlur) != 0;
         return;
@@ -3738,6 +3785,8 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
         if (!std::exchange(logged, true)) LOGR("Vulkan: resolve to format %u left out", r.dst_format);
     }
     ResolveRan(r.dst_base, [&] { return ReadCopyOf(r.dst_base); });
+    fcip::SunResolved(r.dst_base);
+    if (src) shadow_maps_.Resolve(src->key, r.dst_base, src->width);
     // the copy clears only the rect it copied, as a title resolving tile by tile needs
     if (src && r.clear) {
         const Rect& c = r.rect;
@@ -4215,6 +4264,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     frame_++;
     HashAhead();
     frame_textures_.clear();
+    DropIdleShadowMaps();
     RecycleFrame(CurrentFrame());
     Begin();
     if (texturedumper::Update()) ReleasePackTextures();
@@ -4425,6 +4475,63 @@ bool VulkanBackend::Smaa(PassSrc& src, VkFormat fmt, uint32_t w, uint32_t h) {
               FullPass(passes, "vs_blend", "smaa_blend", Out(smaa_[2]), {src, Src(smaa_[1])}, p);
     if (ok) src = Src(smaa_[2]);
     return ok;
+}
+
+// Shadow maps and ambient occlusion
+
+// shadow maps of a side the setting left, or that no shadow frame drew for a while
+void VulkanBackend::DropIdleShadowMaps() {
+    auto target = [&](uint64_t key) { DropTarget(key); };
+    auto resolve = [&](uint32_t base) { DropResolved(base); };
+    if (!shadow_maps_.Present(presents_, target, resolve)) return;
+    EndRendering();
+    Unbind();
+}
+
+Resolved* VulkanBackend::SunMap(uint32_t base) {
+    auto map = resolved_.find(ResolvedKey(base, 0));
+    return map != resolved_.end() && map->second.img.image ? &map->second : nullptr;
+}
+
+// the sharper sun maps over the far one and the soft filter, PickSunMaps'
+bool VulkanBackend::SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
+    auto has = [&](uint32_t base) { return SunMap(base) != nullptr; };
+    if (!PickSunMaps(s, info, shadow_maps_, has, opt, sun_pick_)) return false;
+    for (uint32_t i = 0; i < sun_pick_.maps.count; i++) sun_[i] = SunMap(sun_pick_.maps.bases[i]);
+    return true;
+}
+
+// multiplies occlusion from the bound depth into the bound colour target; RTAO without ray tracing is GTAO
+void VulkanBackend::Occlusion(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    if (!EnsurePassTarget(ao_[0], kAoFormat, w, h) || !EnsurePassTarget(ao_[1], kAoFormat, w, h)) return;
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    static const auto hlsl = ViewPasses(kAoHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    const char* entry = a.method == kAoSsao ? "occlusion" : "gtao";
+    PassSrc depth = Src(*ds);
+    // opt.zw: the blur's step
+    bool ok = FullPass(passes, "vs", entry, Out(ao_[0]), {depth}, c, kAoConstants, &rect);
+    c[18] = 1;
+    ok = ok && FullPass(passes, "vs", "occlusion_blur", Out(ao_[1]), {depth, Src(ao_[0])}, c, kAoConstants, &rect);
+    c[18] = 0;
+    c[19] = 1;
+    if (!ok) return;
+    FullPass(passes, "vs", "occlusion_apply", Out(*rt), {depth, Src(ao_[1])}, c, kAoConstants, &rect,
+             PassBlend::Occlusion);
 }
 
 // Motion vectors and TAA
