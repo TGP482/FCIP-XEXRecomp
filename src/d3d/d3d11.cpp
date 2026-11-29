@@ -371,6 +371,26 @@ struct PassTarget {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 };
 
+// a resolve the CPU reads, copied at title size into staging at the resolve: the title's thread maps it on the
+// immediate context, which takes calls from either thread
+class StagedCopy final : public ReadCopy {
+public:
+    StagedCopy(ComPtr<ID3D11DeviceContext1> ctx, ComPtr<ID3D11Texture2D> staging, uint32_t w, uint32_t h)
+        : ctx_(std::move(ctx)), staging_(std::move(staging)), w_(w), h_(h) {}
+    void Write(const xenos::TextureFetch& t) override {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+        WriteTitleTexels(static_cast<const uint8_t*>(m.pData), m.RowPitch, w_, h_, t);
+        ctx_->Unmap(staging_.Get(), 0);
+    }
+
+private:
+    ComPtr<ID3D11DeviceContext1> ctx_;
+    ComPtr<ID3D11Texture2D> staging_;
+    uint32_t w_;  // the copy's texels, with the blocks resolves wrote past the texture
+    uint32_t h_;
+};
+
 enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, ClearDepth, Count };
 
 // XEX_PERF: what one second of frames cost, logged once a second
@@ -492,11 +512,16 @@ private:
 
     // resolves, copies and present
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1);
+    void MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
     void CopyOnHost(const CopyArgs& c, const xenos::TextureFetch& src, const xenos::TextureFetch& dst);
+    void KeepBlocks(Target& src, Resolved& dst, const ResolveArgs& r);
+    Resolved* CpuSource(uint32_t base);
+    bool StageTexels(const Resolved& from, ComPtr<ID3D11Texture2D>& staging);
+    std::shared_ptr<ReadCopy> ReadCopyOf(uint32_t base);
     void WriteResolved(const uint32_t fetch[6]);
     void SetPass(Pass p, ID3D11ShaderResourceView* src, const PassConstants& c, const D3D11_VIEWPORT& vp,
                  const RECT& scissor);
@@ -584,10 +609,19 @@ private:
     WorkPool pool_;  // after what its jobs use, so it stops first
     std::unordered_map<uint64_t, Resolved> resolved_;  // by ResolvedKey
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
-    // WriteResolved's resolve at title size and the staging copy it is read through
-    ComPtr<ID3D11Texture2D> cpu_texels_;
-    ComPtr<ID3D11RenderTargetView> cpu_rtv_;
+    // the CPU's reads: a resolve at title size, the staging copy a lock reads it through, and each read address's
+    // copies made at its resolves, as many as the reads keep
+    PassTarget cpu_texels_;
     ComPtr<ID3D11Texture2D> cpu_staging_;
+    struct ReadRing {
+        ComPtr<ID3D11Texture2D> staging[kReadBacks];
+        uint32_t next = 0;
+    };
+    std::unordered_map<uint32_t, ReadRing> read_rings_;
+    bool locked_ = false;  // the immediate context takes calls from the title's thread too
+    std::unordered_map<uint32_t, Resolved> blocks_;  // by address: a resolve with the whole blocks it writes past
+    bool blur_ = false;  // between kClearBlur and kClearBlurEnd
+    fcip::OceanLook ocean_;  // the original Xbox ocean's look while it flags a draw
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
     std::unordered_map<const Variant*, ComPtr<ID3D11PixelShader>> pixel_shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D11BlendState>> blend_states_;
@@ -685,6 +719,7 @@ private:
 };
 
 D3D11Backend::~D3D11Backend() {
+    DropReadBacks();
     if (started_) {
         Unmap();
         ImGui_ImplDX11_Shutdown();
@@ -753,6 +788,12 @@ bool D3D11Backend::CreateDevice() {
         return false;
     }
     if (fences) latency_fence_ = std::make_shared<FenceWaiter>(fence_);
+    // the title's thread maps the CPU's resolve copies on the immediate context too
+    ComPtr<ID3D11Multithread> mt;
+    if (SUCCEEDED(ctx_.As(&mt))) {
+        mt->SetMultithreadProtected(TRUE);
+        locked_ = true;
+    }
     ComPtr<IDXGIFactory5> f5;
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
@@ -1839,6 +1880,16 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     ShaderOptions ps_opt;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
+    // FCIP's flags on the pixel shader's fetches of resolves
+    auto resolve = [&](uint32_t i) {
+        uint32_t fetch[6];
+        ReadFetch(s, s.ps->info.textures[i].fetch, fetch);
+        return FindResolved(xenos::DecodeTextureFetch(fetch), s.ps->info.textures[i]);
+    };
+    bool ocean = s.ps && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
+                 PickOceanReflection(s.ps->info, resolve, ps_opt);
+    bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
+    float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
@@ -1876,6 +1927,11 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     FillDrawConstants(s, bound.w, bound.h, 1, c);
     c.vpos_scale = 1 / bound.scale;
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
+    if (ocean) {
+        c.ext[0] = ocean_.amount;
+        c.ext[1] = ocean_.pivot;
+    }
+    if (blur > 0) c.ext[0] = blur;
     BindConstants(s, c);
     g_perf.draws++;
 
@@ -1926,7 +1982,11 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
 void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                          const Rect* rect) {
-    // FCIP's passes ride in marker clears, which this renderer leaves out
+    if (flags & (kClearBlur | kClearBlurEnd)) {
+        blur_ = (flags & kClearBlur) != 0;
+        return;
+    }
+    // FCIP's other passes ride in marker clears, which this renderer leaves out
     if (flags & ~(kClearColors | kClearZ | kClearStencil)) return;
     g_perf.clears++;
     uint32_t height = TargetHeight(s);
@@ -1978,12 +2038,15 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         uint32_t h = std::max(r.dst_height, 1u);
         Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, r.dst_faces);
         dst.copied = -1;
-        if (dst.tex) CopyResolve(*src, dst, r);
+        if (dst.tex) {
+            CopyResolve(*src, dst, r);
+            KeepBlocks(*src, dst, r);
+        }
     } else if (src) {
         static bool logged = false;
         if (!std::exchange(logged, true)) LOGR("D3D11: resolve to format %u left out", r.dst_format);
     }
-    ResolveRan(r.dst_base);
+    ResolveRan(r.dst_base, [&] { return ReadCopyOf(r.dst_base); });
     // the copy clears only the rect it copied, as a title resolving tile by tile needs
     if (src && r.clear) {
         const Rect& c = r.rect;
@@ -2020,6 +2083,13 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
         spare_resolved_.emplace(key, std::move(dst));
         dst = {};
     }
+    MakeResolved(dst, format, w, h, faces);
+    return dst;
+}
+
+// a resolve's texture at the render scale, with a view a face
+void D3D11Backend::MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+    dst = {};
     dst.format = format;
     dst.width = w;
     dst.height = h;
@@ -2034,7 +2104,7 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     d.SampleDesc.Count = 1;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     d.MiscFlags = faces == 6 ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
-    if (FAILED(dev_->CreateTexture2D(&d, nullptr, &dst.tex))) return dst;
+    if (FAILED(dev_->CreateTexture2D(&d, nullptr, &dst.tex))) return;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = format;
     if (faces == 6) {
@@ -2054,7 +2124,6 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
         rv.Texture2DArray.ArraySize = 1;
         dev_->CreateRenderTargetView(dst.tex.Get(), &rv, &dst.rtv[f]);
     }
-    return dst;
 }
 
 void D3D11Backend::DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it) { spare_resolved_.erase(it); }
@@ -2063,6 +2132,7 @@ void D3D11Backend::DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterat
 void D3D11Backend::DropResolved(uint32_t base) {
     std::erase_if(resolved_, [&](auto& entry) { return uint32_t(entry.first) == base; });
     std::erase_if(spare_resolved_, [&](auto& entry) { return uint32_t(entry.first) == base; });
+    blocks_.erase(base);
     // a bound view may show the resolve
     Unbind();
 }
@@ -2115,30 +2185,44 @@ void D3D11Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     RunPass(Pass::Blit, to.rtv[0].Get(), from.srv.Get(), c, vp, sc);
 }
 
-// the last resolve to a texture the CPU reads: written to guest memory now, after the GPU finished it, each title
-// texel the box of host texels it covers
-void D3D11Backend::WriteResolved(const uint32_t fetch[6]) {
-    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
-    const xenos::FormatInfo& fi = xenos::Info(t.format);
-    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
-    if (t.mip_min || resolved == resolved_.end() || fi.block != 1 || fi.convert != xenos::Convert::None) return;
-    // a texture of another size or format at the address replaced the resolve
-    Resolved& from = resolved->second;
-    bool same = from.format == HostTextureFormat(t) && from.width == t.width && from.height == t.height;
-    if (!from.tex || from.faces != 1 || !same || !EnsurePass(Pass::Blit)) return;
+// a rect not a multiple of 8 also writes the EDRAM past it into memory the CPU may read, which the texture lacks: kept
+// beside it from then on, as RAM keeps it
+void D3D11Backend::KeepBlocks(Target& src, Resolved& dst, const ResolveArgs& r) {
+    ResolveArgs whole = r;
+    whole.rect.x2 = (r.rect.x2 + kResolveBlock - 1) / kResolveBlock * kResolveBlock;
+    whole.rect.y2 = (r.rect.y2 + kResolveBlock - 1) / kResolveBlock * kResolveBlock;
+    uint32_t width = std::max(dst.width, uint32_t(r.dst_x + whole.rect.x2 - whole.rect.x1));
+    uint32_t height = std::max(dst.height, uint32_t(r.dst_y + whole.rect.y2 - whole.rect.y1));
+    auto kept = blocks_.find(r.dst_base);
+    bool past = width > dst.width || height > dst.height;
+    if (dst.faces != 1 || (!past && kept == blocks_.end())) return;
+    Resolved& block = blocks_[r.dst_base];
+    width = std::max(width, block.width);
+    height = std::max(height, block.height);
+    if (!Fits(block, dst.format, width, height, 1, scale_)) MakeResolved(block, dst.format, width, height, 1);
+    if (!block.tex) return;
+    // the texture over what earlier resolves left past it, then this resolve's blocks
+    ctx_->CopySubresourceRegion(block.tex.Get(), 0, 0, 0, 0, dst.tex.Get(), 0, nullptr);
+    if (past) CopyResolve(src, block, whole);
+}
+
+// what RAM holds at base after its last resolve: the texture, or the texture with the blocks resolves wrote past it
+Resolved* D3D11Backend::CpuSource(uint32_t base) {
+    if (auto block = blocks_.find(base); block != blocks_.end() && block->second.tex) return &block->second;
+    auto kept = resolved_.find(ResolvedKey(base, 0));
+    return kept != resolved_.end() && kept->second.tex ? &kept->second : nullptr;
+}
+
+// from at title size, each title texel the box of host texels it covers, then into staging, made to fit
+bool D3D11Backend::StageTexels(const Resolved& from, ComPtr<ID3D11Texture2D>& staging) {
+    if (from.faces != 1 || !EnsurePass(Pass::Blit)) return false;
+    if (!EnsurePassTarget(cpu_texels_, from.format, from.width, from.height)) return false;
     D3D11_TEXTURE2D_DESC d{};
-    if (cpu_staging_) cpu_texels_->GetDesc(&d);
-    if (!cpu_staging_ || d.Width != t.width || d.Height != t.height || d.Format != from.format) {
-        cpu_staging_.Reset();
-        d = {t.width, t.height, 1, 1, from.format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
-        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &cpu_texels_)) ||
-            FAILED(dev_->CreateRenderTargetView(cpu_texels_.Get(), nullptr, &cpu_rtv_))) {
-            return;
-        }
-        d.Usage = D3D11_USAGE_STAGING;
-        d.BindFlags = 0;
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &cpu_staging_))) return;
+    if (staging) staging->GetDesc(&d);
+    if (!staging || d.Width != from.width || d.Height != from.height || d.Format != from.format) {
+        d = {from.width, from.height, 1, 1, from.format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        staging.Reset();
+        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &staging))) return false;
     }
     D3D11_TEXTURE2D_DESC host{};
     from.tex->GetDesc(&host);
@@ -2148,13 +2232,44 @@ void D3D11Backend::WriteResolved(const uint32_t fetch[6]) {
     c.opts[1] = 1;  // alpha kept
     c.opts[2] = std::ceil(from.scale);  // taps per axis
     c.opts[3] = 1;
-    D3D11_VIEWPORT vp{0, 0, float(t.width), float(t.height), 0, 1};
-    RECT sc{0, 0, LONG(t.width), LONG(t.height)};
-    RunPass(Pass::Blit, cpu_rtv_.Get(), from.srv.Get(), c, vp, sc);
-    ctx_->CopyResource(cpu_staging_.Get(), cpu_texels_.Get());
+    D3D11_VIEWPORT vp{0, 0, float(from.width), float(from.height), 0, 1};
+    RECT sc{0, 0, LONG(from.width), LONG(from.height)};
+    RunPass(Pass::Blit, cpu_texels_.rtv.Get(), from.srv.Get(), c, vp, sc);
+    ctx_->CopyResource(staging.Get(), cpu_texels_.tex.Get());
+    return true;
+}
+
+// at a resolve to an address the CPU reads: the copy its next lock there reads, a frame late when it reads one each
+// frame; null when the title's thread can't map it
+std::shared_ptr<ReadCopy> D3D11Backend::ReadCopyOf(uint32_t base) {
+    Resolved* from = CpuSource(base);
+    auto resolve = resolved_.find(ResolvedKey(base, 0));
+    if (!locked_ || !from || resolve == resolved_.end()) return nullptr;
+    ReadRing& ring = read_rings_[base];
+    ComPtr<ID3D11Texture2D>& staging = ring.staging[ring.next];
+    if (!StageTexels(*from, staging)) return nullptr;
+    ring.next = (ring.next + 1) % kReadBacks;
+    auto copy = std::make_shared<StagedCopy>(ctx_, staging, from->width, from->height);
+    copy->format = resolve->second.format;
+    copy->width = resolve->second.width;
+    copy->height = resolve->second.height;
+    return copy;
+}
+
+// the last resolve to a texture the CPU reads: written to guest memory now, after the GPU finished it
+void D3D11Backend::WriteResolved(const uint32_t fetch[6]) {
+    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+    const xenos::FormatInfo& fi = xenos::Info(t.format);
+    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+    if (t.mip_min || resolved == resolved_.end() || fi.block != 1 || fi.convert != xenos::Convert::None) return;
+    // a texture of another size or format at the address replaced the resolve
+    const Resolved& resolve = resolved->second;
+    bool same = resolve.format == HostTextureFormat(t) && resolve.width == t.width && resolve.height == t.height;
+    Resolved* from = CpuSource(t.base);
+    if (!same || !from || !StageTexels(*from, cpu_staging_)) return;
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(ctx_->Map(cpu_staging_.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
-    WriteTexels(static_cast<const uint8_t*>(m.pData), m.RowPitch, 1, t);
+    WriteTitleTexels(static_cast<const uint8_t*>(m.pData), m.RowPitch, from->width, from->height, t);
     ctx_->Unmap(cpu_staging_.Get(), 0);
 }
 

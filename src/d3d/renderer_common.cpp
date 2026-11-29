@@ -2,6 +2,8 @@
 
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cwchar>
 #include <vector>
@@ -190,6 +192,24 @@ std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
         }
     }
     return m;
+}
+
+void WriteTitleTexels(const uint8_t* p, uint32_t row_pitch, uint32_t w, uint32_t h, const xenos::TextureFetch& t) {
+    uint32_t bytes = xenos::Info(t.format).bytes;
+    uint32_t log2 = uint32_t(std::countr_zero(bytes));
+    xenos::Level l = xenos::Levels(t)[0];
+    uint8_t* memory = const_cast<uint8_t*>(Guest(l.address));
+    w = std::min(w, l.pitch_blocks);
+    h = std::min(h, l.rows_blocks);
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t texel[16];
+            std::memcpy(texel, p + size_t(y) * row_pitch + size_t(x) * bytes, bytes);
+            xenos::SwapEndian(texel, bytes, t.endian);
+            uint32_t index = t.tiled ? xenos::TiledOffset2D(x, y, l.pitch_blocks, log2) : y * l.pitch_blocks + x;
+            std::memcpy(memory + (size_t(index) << log2), texel, bytes);
+        }
+    }
 }
 
 }  // namespace gpu

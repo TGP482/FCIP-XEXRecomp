@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 
+#include "common/render_pass.h"
 #include "d3d/occlusion.h"
 #include "gpu/state.h"
 #include "gpu/xenos_format.h"
@@ -57,6 +58,42 @@ void OcclusionConstants(const OcclusionArgs& a, const DrawConstants& d, const RE
 bool DepthFormat(xenos::TexFormat f);
 // a colour map's formats, not a normal map's two channels or a mask's one
 bool AlbedoFormat(xenos::TexFormat f);
+
+constexpr int32_t kResolveBlock = 8;  // the library rounds a resolve's right and bottom edges up to this
+// title texels in host order into guest memory as the texture lays them out, as far as its level's memory reaches
+void WriteTitleTexels(const uint8_t* p, uint32_t row_pitch, uint32_t w, uint32_t h, const xenos::TextureFetch& t);
+
+// original Xbox ocean: one square resolve (the reflection map) beside a wide one (the screen behind the water). find(i)
+// is the resolve pixel texture i reads, null for none
+template <class Find>
+bool PickOceanReflection(const ShaderInfo& info, Find find, ShaderOptions& opt) {
+    int reflection = -1;
+    bool screen = false;
+    for (uint32_t i = 0; i < info.textures.size(); i++) {
+        const auto* r = find(i);
+        if (!r) continue;
+        if (r->width == r->height && reflection >= 0) return false;
+        if (r->width == r->height) reflection = int(i);
+        if (r->width > r->height) screen = true;
+    }
+    if (reflection < 0 || !screen) return false;
+    opt.tex_flags[reflection] |= fcip::kOceanReflection;
+    opt.tex_flags[fcip::kOceanOut] |= fcip::kOceanReflection;
+    return true;
+}
+
+// a blur pass's draws over an upscaled resolve: its taps, whole title texels apart, would skip host texels. The
+// resolve's host texels per title texel, 0 for none
+template <class Find>
+float PickBlur(const ShaderInfo& info, Find find, ShaderOptions& opt) {
+    for (uint32_t i = 0; i < info.textures.size(); i++) {
+        const auto* r = find(i);
+        if (!r || r->scale <= 1) continue;
+        opt.tex_flags[fcip::kBlurOut] = 1;
+        return r->scale;
+    }
+    return 0;
+}
 
 // the sign of a triangle's area in the map's uv that the draw's raster culls, 0 none: a front face is clockwise in the
 // window, counterclockwise with PA_SU_SC_MODE_CNTL bit 2 clear, and clockwise is a positive area with y down

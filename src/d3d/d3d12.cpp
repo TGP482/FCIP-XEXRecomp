@@ -348,13 +348,12 @@ struct Resolved {
     float scale = 1;    // host texels per title texel
 };
 
-constexpr int kReadBacks = 4;  // a frame's resolves to one address, and the one a frame back
-
 // a resolve the CPU reads: a copy at title size each time the title resolves there
 struct ReadBack {
     ComPtr<ID3D12Resource> buffer[kReadBacks];
     uint64_t seq[kReadBacks] = {};    // which resolve to the address each holds
     uint64_t fence[kReadBacks] = {};  // the submission it lands in
+    std::shared_ptr<ReadCopy> copy[kReadBacks];  // another renderer's, in place of buffer and fence
     uint32_t next = 0;
     uint64_t frame_start = 0;   // resolves issued to the address when the title's frame began
     uint64_t last_frame = 0;    // those the frame before issued
@@ -379,21 +378,6 @@ struct CpuReads {
     uint64_t run = 0;     // those the render thread ran
 };
 CpuReads g_cpu;
-
-// the renderer goes: its copies with it, the title's counts stay for the next one
-void DropReadBacks() {
-    std::lock_guard lock(g_cpu.lock);
-    for (auto& [base, rb] : g_cpu.read) {
-        for (uint32_t i = 0; i < kReadBacks; i++) {
-            rb.buffer[i].Reset();
-            rb.seq[i] = 0;
-            rb.fence[i] = 0;
-        }
-    }
-    g_cpu.fence = nullptr;
-}
-
-constexpr int32_t kResolveBlock = 8;  // the library rounds a resolve's right and bottom edges up to this
 
 // everything a pipeline depends on beyond the root signature
 struct PipelineKey {
@@ -2792,24 +2776,15 @@ bool D3D12Backend::SunCascade(const State& s, const ShaderInfo& info, ShaderOpti
     return true;
 }
 
-// original Xbox ocean: one square resolve (the reflection map) beside a wide one (the screen behind the water)
+// the original Xbox ocean's draws, PickOceanReflection's
 bool D3D12Backend::OceanFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
     if (info.textures.size() > fcip::kOceanOut || !fcip::OceanLookDrawn(ocean_)) return false;
-    int reflection = -1;
-    bool screen = false;
-    for (uint32_t i = 0; i < info.textures.size(); i++) {
+    auto resolve = [&](uint32_t i) {
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
-        Resolved* r = FindResolved(xenos::DecodeTextureFetch(fetch), info.textures[i], ShaderStage::Pixel, i);
-        if (!r) continue;
-        if (r->width == r->height && reflection >= 0) return false;
-        if (r->width == r->height) reflection = int(i);
-        if (r->width > r->height) screen = true;
-    }
-    if (reflection < 0 || !screen) return false;
-    opt.tex_flags[reflection] |= fcip::kOceanReflection;
-    opt.tex_flags[fcip::kOceanOut] |= fcip::kOceanReflection;
-    return true;
+        return FindResolved(xenos::DecodeTextureFetch(fetch), info.textures[i], ShaderStage::Pixel, i);
+    };
+    return PickOceanReflection(info, resolve, opt);
 }
 
 // the water's draws into the caustics' target: the wide colour resolve they show behind them takes the light, or with
@@ -2831,19 +2806,18 @@ bool D3D12Backend::CausticsFlags(const State& s, const ShaderInfo& info, ShaderO
     return true;
 }
 
-// a blur pass's draws over an upscaled resolve: its taps, whole title texels apart, would skip host texels
+// a blur pass's draws over an upscaled resolve, PickBlur's
 bool D3D12Backend::BlurFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
     if (!blur_ || info.textures.size() > fcip::kBlurOut) return false;
-    for (uint32_t i = 0; i < info.textures.size(); i++) {
+    auto resolve = [&](uint32_t i) {
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
-        Resolved* r = FindResolved(xenos::DecodeTextureFetch(fetch), info.textures[i], ShaderStage::Pixel, i);
-        if (!r || r->scale <= 1) continue;
-        opt.tex_flags[fcip::kBlurOut] = 1;
-        blur_scale_ = r->scale;
-        return true;
-    }
-    return false;
+        return FindResolved(xenos::DecodeTextureFetch(fetch), info.textures[i], ShaderStage::Pixel, i);
+    };
+    float scale = PickBlur(info, resolve, opt);
+    if (scale <= 0) return false;
+    blur_scale_ = scale;
+    return true;
 }
 
 // the soft filter's flags on a fetch of the map at base, none when it is no shadow map
@@ -5742,25 +5716,6 @@ void D3D12Backend::CopyResolvedOnHost(const xenos::TextureFetch& src, const xeno
     latest_[dst.base] = key;
 }
 
-// title texels in host order into guest memory as the texture lays them out, as far as its level's memory reaches
-void WriteTexels(const uint8_t* p, uint32_t row_pitch, uint32_t w, uint32_t h, const xenos::TextureFetch& t) {
-    uint32_t bytes = xenos::Info(t.format).bytes;
-    uint32_t log2 = uint32_t(std::countr_zero(bytes));
-    xenos::Level l = xenos::Levels(t)[0];
-    uint8_t* memory = const_cast<uint8_t*>(Guest(l.address));
-    w = std::min(w, l.pitch_blocks);
-    h = std::min(h, l.rows_blocks);
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            uint8_t texel[16];
-            std::memcpy(texel, p + size_t(y) * row_pitch + size_t(x) * bytes, bytes);
-            xenos::SwapEndian(texel, bytes, t.endian);
-            uint32_t index = t.tiled ? xenos::TiledOffset2D(x, y, l.pitch_blocks, log2) : y * l.pitch_blocks + x;
-            std::memcpy(memory + (size_t(index) << log2), texel, bytes);
-        }
-    }
-}
-
 // what RAM holds at base after its last resolve: the texture, or the texture with the blocks resolves wrote past it
 Resolved* D3D12Backend::CpuSource(uint32_t base) {
     if (auto block = blocks_.find(base); block != blocks_.end()) return &block->second;
@@ -5857,7 +5812,7 @@ void D3D12Backend::WriteResolved(const uint32_t fetch[6]) {
     Submit(true);
     uint8_t* p = nullptr;
     if (SUCCEEDED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&p)))) {
-        WriteTexels(p, fp.Footprint.RowPitch, from->width, from->height, t);
+        WriteTitleTexels(p, fp.Footprint.RowPitch, from->width, from->height, t);
         D3D12_RANGE none{0, 0};
         buffer->Unmap(0, &none);
     }
@@ -6717,10 +6672,14 @@ bool ApplyReadBack(const uint32_t fetch[6]) {
     // a texture of another size or format at the address replaced the resolve
     bool same = rb.format == HostTextureFormat(t) && rb.width == t.width && rb.height == t.height;
     if (!same) return true;
+    if (rb.copy[slot]) {
+        rb.copy[slot]->Write(t);
+        return true;
+    }
     g_cpu.fence->SetEventOnCompletion(rb.fence[slot], nullptr);
     uint8_t* p = nullptr;
     if (FAILED(rb.buffer[slot]->Map(0, nullptr, reinterpret_cast<void**>(&p)))) return true;
-    WriteTexels(p, rb.row_pitch, rb.copy_width, rb.copy_height, t);
+    WriteTitleTexels(p, rb.row_pitch, rb.copy_width, rb.copy_height, t);
     D3D12_RANGE none{0, 0};
     rb.buffer[slot]->Unmap(0, &none);
     return true;
@@ -6738,10 +6697,22 @@ void WaitCopy(uint64_t n) {
     g_cpu.ran.wait(lock, [&] { return g_cpu.run >= n; });
 }
 
-void ResolveRan(uint32_t base) {
+void ResolveRan(uint32_t base, const std::function<std::shared_ptr<ReadCopy>()>& copy) {
     {
         std::lock_guard lock(g_cpu.lock);
-        g_cpu.done[base]++;
+        uint64_t seq = ++g_cpu.done[base];
+        auto read = g_cpu.read.find(base);
+        std::shared_ptr<ReadCopy> made = read != g_cpu.read.end() ? copy() : nullptr;
+        if (made) {
+            ReadBack& rb = read->second;
+            uint32_t slot = rb.next;
+            rb.format = made->format;
+            rb.width = made->width;
+            rb.height = made->height;
+            rb.copy[slot] = std::move(made);
+            rb.seq[slot] = seq;
+            rb.next = (slot + 1) % kReadBacks;
+        }
     }
     g_cpu.ran.notify_all();
 }
@@ -6756,6 +6727,19 @@ void CopyRan(uint32_t dst_base) {
         g_cpu.run++;
     }
     g_cpu.ran.notify_all();
+}
+
+void DropReadBacks() {
+    std::lock_guard lock(g_cpu.lock);
+    for (auto& [base, rb] : g_cpu.read) {
+        for (uint32_t i = 0; i < kReadBacks; i++) {
+            rb.buffer[i].Reset();
+            rb.copy[i].reset();
+            rb.seq[i] = 0;
+            rb.fence[i] = 0;
+        }
+    }
+    g_cpu.fence = nullptr;
 }
 
 }  // namespace gpu
