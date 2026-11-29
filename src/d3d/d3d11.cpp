@@ -44,6 +44,7 @@
 #include "d3d/pass_hlsl.h"
 #include "d3d/readback.h"
 #include "d3d/renderer_common.h"
+#include "d3d/shader_archive.h"
 #include "d3d/smaa_shader.h"
 #include "d3d/smaa_textures.h"
 #include "imgui.h"
@@ -871,6 +872,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     SetDrawsMotion(true);
     LOGR("D3D11: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
+    d3d::ShaderArchiveFor(ShaderTarget::Dxbc);
     return true;
 }
 
@@ -1279,8 +1281,8 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
-    std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc);
-    const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
+    const wchar_t* profile = nullptr;
+    std::string hlsl = VariantHlsl(s->stage, s->code.data(), s->code.size(), opt, v->info, profile, ShaderTarget::Dxbc);
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
     if (Async()) {

@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -22,6 +24,7 @@
 #include "common/settings.h"
 #include "core/log.h"
 #include "d3d/fsr.h"
+#include "d3d/motion.h"
 #include "d3d/occlusion.h"
 #include "gpu/compiler.h"
 #include "gpu/shaders.h"
@@ -41,27 +44,55 @@ struct ArchiveShader {
     uint64_t hash = 0;  // as the renderer's Shader::hash
 };
 
-// the variants the settings draw with first and the recorded pipelines, which loading screens wait for; then, with
-// FSR's DLLs loaded, the motion vector variants the settings leave out, so turning FSR or TAA on later finds them built
+// the archive, read once at boot
 std::vector<ArchiveShader> g_shaders;
 std::unordered_map<uint64_t, size_t> g_by_hash;
 size_t g_listed = 0;
-bool g_motion_first = false;
-size_t g_jobs = 0;
-std::atomic<size_t> g_next{0};
-std::atomic<size_t> g_done{0};  // of the first pass
-std::atomic<size_t> g_motion_done{0};
+
+// one compile of the archive with a renderer's compiler: the variants the settings draw with first and the recorded
+// pipelines, which a boot's loading screens wait for; then, where the renderer draws motion vectors, the motion vector
+// variants the settings leave out, so turning FSR or TAA on later finds them built
+struct Pass {
+    gpu::ShaderTarget target = gpu::ShaderTarget::Dxil;
+    bool hold = false;  // the boot's: loading screens wait for its first part
+    bool motion_first = false;
+    uint32_t generation = 0;
+    size_t jobs = 0;
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> done{0};  // of the first part
+    std::atomic<size_t> motion_done{0};
+    std::atomic<uint32_t> listed[4] = {};  // by gpu::Listed
+    std::atomic<size_t> listed_done{0};
+    std::chrono::steady_clock::time_point start;
+};
+std::mutex g_lock;
+std::shared_ptr<Pass> g_pass;  // the newest
+std::atomic<uint32_t> g_generation{0};  // a pass's threads leave at their next job once a newer one starts
+gpu::ShaderTarget g_target = gpu::ShaderTarget::Dxil;  // the live renderer's compiler
+bool g_read = false;
 std::atomic<bool> g_loading{false};
-std::chrono::steady_clock::time_point g_start;
 
-size_t FirstPassJobs() { return g_shaders.size() + g_listed; }
+const char* TargetName(gpu::ShaderTarget t) {
+    switch (t) {
+        case gpu::ShaderTarget::Dxbc: return "Direct3D 11";
+        case gpu::ShaderTarget::Spirv: return "Vulkan";
+        default: return "Direct3D 12";
+    }
+}
 
-bool FirstPassDone() { return g_done >= FirstPassJobs(); }
+size_t FirstPartJobs() { return g_shaders.size() + g_listed; }
 
-void LogReady(const char* what) {
-    float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_start).count();
-    LOGR("d3d: %zu archive shaders and %zu recorded pipelines ready%s in %.1f s", g_shaders.size(), g_listed, what,
-         seconds);
+bool FirstPartDone(const Pass& p) { return p.done >= FirstPartJobs(); }
+
+std::shared_ptr<Pass> Newest() {
+    std::lock_guard lock(g_lock);
+    return g_pass;
+}
+
+void LogReady(const Pass& p, const char* what) {
+    float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - p.start).count();
+    LOGR("d3d: %zu archive shaders and %zu recorded pipelines ready for %s%s in %.1f s", g_shaders.size(), g_listed,
+         TargetName(p.target), what, seconds);
 }
 
 uint32_t Be32(const std::vector<uint8_t>& b, size_t at) {
@@ -104,12 +135,15 @@ std::vector<ArchiveShader> ReadArchive(const std::vector<uint8_t>& file) {
     return shaders;
 }
 
-void Compile(const ArchiveShader& a, const gpu::ShaderOptions& opt, gpu::ShaderInfo& info) {
+// a variant as the renderer's draws compile it, so its code is in their cache
+void Compile(const ArchiveShader& a, const gpu::ShaderOptions& opt, gpu::ShaderInfo& info, gpu::ShaderTarget target) {
     gpu::ShaderStage stage = a.vertex ? gpu::ShaderStage::Vertex : gpu::ShaderStage::Pixel;
     const wchar_t* profile = nullptr;
-    std::string hlsl = gpu::VariantHlsl(stage, a.code.data(), a.code.size(), opt, info, profile);
-    std::vector<uint8_t> dxil;
-    if (gpu::CompileHlsl(hlsl, profile, dxil)) gpu::KeepTranslation(a.hash, opt, info, profile, hlsl);
+    std::string hlsl = gpu::VariantHlsl(stage, a.code.data(), a.code.size(), opt, info, profile, target);
+    std::vector<uint8_t> code;
+    if (!gpu::CompileHlsl(hlsl, profile, code, target)) return;
+    // Direct3D 12's draws take the translation too
+    if (target == gpu::ShaderTarget::Dxil) gpu::KeepTranslation(a.hash, opt, info, profile, hlsl);
 }
 
 // a light's shadow sampler, which draws give a kShadowOut mode whichever map they bind to it
@@ -134,19 +168,19 @@ std::vector<uint8_t> ShadowModes() {
 
 // the variants a first draw asks for: a vertex shader linked straight through, a pixel shader with and without its
 // alpha test, and for a shadow receiver its shadow modes, a traced alpha test with its depth pass
-void CompileArchiveShader(const ArchiveShader& a, bool motion) {
+void CompileArchiveShader(const ArchiveShader& a, bool motion, gpu::ShaderTarget target) {
     gpu::ShaderOptions opt;
     opt.motion = motion;
     gpu::ShaderInfo info;
     if (a.vertex) {
-        Compile(a, opt, info);
+        Compile(a, opt, info, target);
         return;
     }
     opt.vpos_reg = a.vpos;
     bool ultra = fcip::Get().shadow_filter == fcip::kFilterRayUltra;
     for (bool alpha : {false, true}) {
         opt.alpha_test = alpha;
-        Compile(a, opt, info);
+        Compile(a, opt, info, target);
         if (!ReadsShadows(info)) continue;
         for (uint8_t mode : ShadowModes()) {
             gpu::ShaderOptions shadow = opt;
@@ -154,42 +188,66 @@ void CompileArchiveShader(const ArchiveShader& a, bool motion) {
             bool traced = mode == fcip::kShadowTraced;
             if (traced && alpha && ultra) shadow.tex_flags[fcip::kRayCoarseOut] = 1;
             gpu::ShaderInfo shadow_info;
-            Compile(a, shadow, shadow_info);
+            Compile(a, shadow, shadow_info, target);
             if (!traced || !alpha) continue;
             gpu::ShaderOptions depth = shadow;
             depth.tex_flags[fcip::kShadowOut] = 0;
             depth.tex_flags[fcip::kDepthOut] = 1;
-            Compile(a, depth, shadow_info);
+            Compile(a, depth, shadow_info, target);
         }
     }
 }
 
-// the game's threads come first, except on a loading screen holding for the first pass, where it only draws the screen
-void CompileArchive() {
+void BuildListed(Pass& p, size_t i) {
+    p.listed[size_t(gpu::BuildListedPipeline(i, p.target))]++;
+    if (++p.listed_done < g_listed) return;
+    LOGR("pipeline list for %s: %u made, %u already cached, %u with shaders not in shaders.dat, %u left out",
+         TargetName(p.target), p.listed[0].load(), p.listed[1].load(), p.listed[2].load(), p.listed[3].load());
+}
+
+// the game's threads come first, except on a loading screen holding for the boot's first part, where it only draws
+// the screen
+void CompileArchive(std::shared_ptr<Pass> p) {
     SetThreadDescription(GetCurrentThread(), L"shader archive");
     bool hold = false;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     size_t count = g_shaders.size();
-    size_t first = FirstPassJobs();
-    for (size_t j = g_next++; j < g_jobs; j = g_next++) {
-        if (hold != (g_loading && !FirstPassDone())) {
+    size_t first = FirstPartJobs();
+    for (size_t j = p->next++; j < p->jobs && p->generation == g_generation; j = p->next++) {
+        if (hold != (p->hold && g_loading && !FirstPartDone(*p))) {
             hold = !hold;
             SetThreadPriority(GetCurrentThread(), hold ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_LOWEST);
         }
         if (j >= first) {
-            CompileArchiveShader(g_shaders[j - first], !g_motion_first);
-            if (++g_motion_done == count) LogReady(" with motion vectors");
+            CompileArchiveShader(g_shaders[j - first], !p->motion_first, p->target);
+            if (++p->motion_done == count) LogReady(*p, " with motion vectors");
             continue;
         }
         if (j >= count) {
-            gpu::BuildListedPipeline(j - count);
-            if (++g_done == first) LogReady("");
+            BuildListed(*p, j - count);
+            if (++p->done == first) LogReady(*p, "");
             continue;
         }
-        CompileArchiveShader(g_shaders[j], false);
-        if (g_motion_first) CompileArchiveShader(g_shaders[j], true);
-        if (++g_done == first) LogReady("");
+        CompileArchiveShader(g_shaders[j], false, p->target);
+        if (p->motion_first) CompileArchiveShader(g_shaders[j], true, p->target);
+        if (++p->done == first) LogReady(*p, "");
     }
+}
+
+// a pass for target on every core, under g_lock
+void StartPass(gpu::ShaderTarget target, bool hold) {
+    auto p = std::make_shared<Pass>();
+    p->target = target;
+    p->hold = hold;
+    // motion vectors as Draw adds them: the settings take them and the renderer draws them
+    bool motion = fsr::Upscaling() || gpu::DrawsMotion();
+    p->motion_first = fcip::Motion() && motion;
+    p->jobs = FirstPartJobs() + (motion && !p->motion_first ? g_shaders.size() : 0);
+    p->start = std::chrono::steady_clock::now();
+    p->generation = ++g_generation;
+    g_pass = p;
+    uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
+    for (uint32_t t = 0; t < threads; t++) std::thread(CompileArchive, p).detach();
 }
 
 }  // namespace
@@ -197,25 +255,32 @@ void CompileArchive() {
 void PrecompileShaderArchive() {
     std::vector<uint8_t> file;
     if (!kernel::ReadGameFile(kShaderArchive, file)) return;
+    std::lock_guard lock(g_lock);
     g_shaders = ReadArchive(file);
     for (size_t i = 0; i < g_shaders.size(); i++) g_by_hash.emplace(g_shaders[i].hash, i);
     g_listed = gpu::ListedPipelineCount();
-    // motion vectors as Draw adds them: FSR, TAA or frame generation on and FSR's shaders present
-    g_motion_first = fcip::Motion() && fsr::Upscaling();
-    g_jobs = FirstPassJobs() + (fsr::Upscaling() && !g_motion_first ? g_shaders.size() : 0);
-    g_start = std::chrono::steady_clock::now();
-    uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
-    for (uint32_t t = 0; t < threads; t++) std::thread(CompileArchive).detach();
+    g_read = true;
+    StartPass(g_target, true);
+}
+
+void ShaderArchiveFor(gpu::ShaderTarget target) {
+    std::lock_guard lock(g_lock);
+    g_target = target;
+    // the boot's pass starts once the archive is read
+    if (!g_read || (g_pass && g_pass->target == target)) return;
+    StartPass(target, false);
 }
 
 bool ShaderArchiveBusy() {
     g_loading = true;
-    return !FirstPassDone();
+    std::shared_ptr<Pass> p = Newest();
+    return p && p->hold && !FirstPartDone(*p);
 }
 
 int ShaderArchivePercent() {
-    if (!g_loading || FirstPassDone()) return -1;
-    return int(g_done * 100 / FirstPassJobs());
+    std::shared_ptr<Pass> p = Newest();
+    if (!g_loading || !p || !p->hold || FirstPartDone(*p)) return -1;
+    return int(p->done * 100 / FirstPartJobs());
 }
 
 const std::vector<uint32_t>* ArchiveCode(uint64_t hash) {

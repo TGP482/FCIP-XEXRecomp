@@ -10,9 +10,9 @@
 
 namespace gpu {
 
-// a variant's HLSL and its profile, as draws make it
+// a variant's HLSL and its profile, as the draws of target's renderer make it
 std::string VariantHlsl(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                        ShaderInfo& info, const wchar_t*& profile);
+                        ShaderInfo& info, const wchar_t*& profile, ShaderTarget target = ShaderTarget::Dxil);
 
 // a variant the boot compile translated and compiled, handed to the draws that use it
 void KeepTranslation(uint64_t shader, const ShaderOptions& opt, const ShaderInfo& info, const wchar_t* profile,
@@ -20,7 +20,10 @@ void KeepTranslation(uint64_t shader, const ShaderOptions& opt, const ShaderInfo
 
 // the recorded pipelines, made ahead from the archive's shaders
 size_t ListedPipelineCount();
-void BuildListedPipeline(size_t i);
+// Skipped: one target's renderer never draws, or that failed to compile
+enum class Listed : uint8_t { Made, Cached, Missing, Skipped };
+// an archive thread: entry i with target's compiler
+Listed BuildListedPipeline(size_t i, ShaderTarget target);
 
 }  // namespace gpu
 
@@ -28,6 +31,8 @@ namespace d3d {
 
 // once the renderer is up
 void PrecompileShaderArchive();
+// a renderer up, its compiler named: past the boot's pass, the archive compiles for it again in the background
+void ShaderArchiveFor(gpu::ShaderTarget target);
 // on a loading screen: true while the archive still compiles, its threads then taking every core
 bool ShaderArchiveBusy();
 // how much of the archive is done while a loading screen holds for it, else -1

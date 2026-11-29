@@ -22,6 +22,7 @@
 #include <functional>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -59,7 +60,12 @@ std::atomic<bool> g_helper_lanes{false};  // shader model 6.6: traced shadows sk
 bool RayTracing() { return g_ray_tracing; }
 
 std::string VariantHlsl(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                        ShaderInfo& info, const wchar_t*& profile) {
+                        ShaderInfo& info, const wchar_t*& profile, ShaderTarget target) {
+    // Direct3D 11's: shader model 5 through FXC
+    if (target == ShaderTarget::Dxbc) {
+        profile = stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
+        return TranslateShader(stage, code, dwords, opt, info, ShaderTarget::Dxbc);
+    }
     std::string hlsl = TranslateShader(stage, code, dwords, opt, info);
     bool rays = stage == ShaderStage::Pixel && opt.tex_flags[fcip::kShadowOut] == fcip::kShadowTraced;
     profile = L"vs_6_0";
@@ -832,7 +838,7 @@ private:
     void FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     ID3D12PipelineState* EnsureResolvePipeline(DXGI_FORMAT rtv, bool ms, bool filter = false);
     uint32_t Samples(uint32_t want);
-    uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
+    uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_.load() : title; }
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage, uint32_t slot);
@@ -1270,7 +1276,7 @@ private:
     uint32_t swap_w_ = 0, swap_h_ = 0;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
-    uint32_t msaa_ = 1;      // host samples of the title's multisampled targets
+    std::atomic<uint32_t> msaa_{1};  // host samples of the title's multisampled targets, MakeListed's too
     uint32_t msaa_set_ = 0;  // app::Settings::msaa they came from
     Extension* ext_ = nullptr;
 
@@ -1374,13 +1380,19 @@ private:
 
 };
 
+// the renderer archive threads make listed pipelines with, held shared while one does
+std::shared_mutex g_d3d12_lock;
 D3D12Backend* g_d3d12 = nullptr;
 
 // ray tracing and the listed pipelines go with the renderer
 D3D12Backend::~D3D12Backend() {
     g_ray_tracing = false;
     g_helper_lanes = false;
-    if (g_d3d12 == this) g_d3d12 = nullptr;
+    {
+        // a listed pipeline being made is finished first
+        std::unique_lock lock(g_d3d12_lock);
+        if (g_d3d12 == this) g_d3d12 = nullptr;
+    }
     if (!dev_) return;
     if (started_) {
         Submit(true);
@@ -1402,7 +1414,6 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateRootSignature()) return false;
     if (dev5_) CreateDividePipeline();
     CreateFrames();
-    g_d3d12 = this;
     LoadPipelineCache();
     ImGui_ImplDX12_Init(dev_.Get(), kFrames, kSwapFormat, ui_heap_.Get(),
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
@@ -1418,6 +1429,12 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     Begin();
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
+    {
+        // listed pipelines from here, with the cache's keys and the MSAA set above
+        std::unique_lock lock(g_d3d12_lock);
+        g_d3d12 = this;
+    }
+    d3d::ShaderArchiveFor(ShaderTarget::Dxil);
     return true;
 }
 
@@ -2227,31 +2244,49 @@ std::vector<uint8_t> ListedDxil(ShaderStage stage, uint64_t shader, const std::v
     return dxil;
 }
 
-struct ListedCounts {
-    std::atomic<uint32_t> made{0};
-    std::atomic<uint32_t> cached{0};
-    std::atomic<uint32_t> missing{0};  // a shader not in shaders.dat, compiled by the game at runtime
-    std::atomic<uint32_t> done{0};
-};
-ListedCounts g_listed;
-
-void BuildListed(const ListedPipeline& e, const std::vector<uint32_t>& vs_code, const std::vector<uint32_t>* ps_code) {
-    // the list is Direct3D 12's pipelines
-    if (!g_d3d12) return;
+// Direct3D 12's: the pipeline made with the live renderer, while it is this one
+Listed BuildListed(const ListedPipeline& e, const std::vector<uint32_t>& vs_code,
+                   const std::vector<uint32_t>* ps_code) {
+    {
+        std::shared_lock lock(g_d3d12_lock);
+        if (!g_d3d12) return Listed::Skipped;
+    }
     std::vector<uint8_t> vs = ListedDxil(ShaderStage::Vertex, e.vs_shader, vs_code, e.vs_opt);
     std::vector<uint8_t> ps;
     if (ps_code) ps = ListedDxil(ShaderStage::Pixel, e.ps_shader, *ps_code, e.ps_opt);
-    if (vs.empty() || (ps_code && ps.empty())) return;
+    if (vs.empty() || (ps_code && ps.empty())) return Listed::Skipped;
     PipelineKey k = e.key;
     k.vs = Hash64(vs.data(), vs.size());
     k.ps = ps_code ? Hash64(ps.data(), ps.size()) : 0;
     D3D12_SHADER_BYTECODE ps_bytes{};
     if (ps_code) ps_bytes = {ps.data(), ps.size()};
-    if (g_d3d12->MakeListed(k, {vs.data(), vs.size()}, ps_bytes)) {
-        g_listed.made++;
-    } else {
-        g_listed.cached++;
-    }
+    std::shared_lock lock(g_d3d12_lock);
+    if (!g_d3d12) return Listed::Skipped;
+    return g_d3d12->MakeListed(k, {vs.data(), vs.size()}, ps_bytes) ? Listed::Made : Listed::Cached;
+}
+
+// Direct3D 11's: the entry's variants into its shader cache, its state objects left to a first draw as they cost the
+// driver nothing. Entries only Direct3D 12 draws (ray tracing, the sampler heap, global illumination) are left out
+Listed ListedDxbc(const ListedPipeline& e, const std::vector<uint32_t>& vs_code,
+                  const std::vector<uint32_t>* ps_code) {
+    const uint8_t* f = e.ps_opt.tex_flags;
+    bool d3d12 = e.vs_opt.sampler_heap || e.ps_opt.sampler_heap || e.key.stream_out || f[fcip::kDepthOut] ||
+                 f[fcip::kShadowOut] == fcip::kShadowTraced || f[fcip::kRayCoarseOut] || f[fcip::kAlbedoOut];
+    if (d3d12) return Listed::Skipped;
+    bool made = false;
+    auto compile = [&](ShaderStage stage, const std::vector<uint32_t>& code, const ShaderOptions& opt) {
+        ShaderInfo info;
+        const wchar_t* profile = nullptr;
+        std::string hlsl = VariantHlsl(stage, code.data(), code.size(), opt, info, profile, ShaderTarget::Dxbc);
+        std::vector<uint8_t> dxbc;
+        if (FindHlsl(hlsl, profile, dxbc, ShaderTarget::Dxbc)) return true;
+        made = true;
+        return CompileHlsl(hlsl, profile, dxbc, ShaderTarget::Dxbc);
+    };
+    bool ok = compile(ShaderStage::Vertex, vs_code, e.vs_opt);
+    if (ps_code) ok = compile(ShaderStage::Pixel, *ps_code, e.ps_opt) && ok;
+    if (!ok) return Listed::Skipped;
+    return made ? Listed::Made : Listed::Cached;
 }
 
 ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PipelineKey& k, const Variant& vs, const Variant* ps) {
@@ -6479,18 +6514,15 @@ void KeepTranslation(uint64_t shader, const ShaderOptions& opt, const ShaderInfo
 
 size_t ListedPipelineCount() { return PipelineList().size(); }
 
-void BuildListedPipeline(size_t i) {
+Listed BuildListedPipeline(size_t i, ShaderTarget target) {
     const ListedPipeline& e = PipelineList()[i];
     const std::vector<uint32_t>* vs_code = d3d::ArchiveCode(e.vs_shader);
     const std::vector<uint32_t>* ps_code = e.ps_shader ? d3d::ArchiveCode(e.ps_shader) : nullptr;
-    if (vs_code && (!e.ps_shader || ps_code)) {
-        BuildListed(e, *vs_code, ps_code);
-    } else {
-        g_listed.missing++;
-    }
-    if (++g_listed.done < PipelineList().size()) return;
-    LOGR("pipeline list: %u made, %u already cached, %u with shaders not in shaders.dat", g_listed.made.load(),
-         g_listed.cached.load(), g_listed.missing.load());
+    // a shader not in shaders.dat, compiled by the game at runtime
+    if (!vs_code || (e.ps_shader && !ps_code)) return Listed::Missing;
+    if (target == ShaderTarget::Dxbc) return ListedDxbc(e, *vs_code, ps_code);
+    if (target == ShaderTarget::Dxil) return BuildListed(e, *vs_code, ps_code);
+    return Listed::Skipped;
 }
 
 void NoteResolve(uint32_t base) {
