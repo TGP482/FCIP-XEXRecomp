@@ -1560,7 +1560,7 @@ std::string Translator::Translate() {
 }  // namespace
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info) {
+                            ShaderInfo& info, ShaderTarget) {
     info = {};
     return Translator(stage, code, dwords, opt, info).Translate();
 }
