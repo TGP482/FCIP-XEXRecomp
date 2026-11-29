@@ -4171,7 +4171,8 @@ bool VulkanBackend::ResizeSwap() {
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
     if (!w || !h) return false;
-    bool hdr = hdr_display_ && fcip::Get().hdr_output;
+    // Windows HDR on: HDR10 either way, SDR is encoded as Windows shows it rather than left to the driver
+    bool hdr = hdr_display_;
     bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_;
     if (!changed && hdr == hdr_want_) return true;
     vkDeviceWaitIdle(device_);
@@ -4298,7 +4299,9 @@ void VulkanBackend::PresentHdr(const xenos::TextureFetch& t, const PassOut& bb) 
     ClearColor(out_[1].img, clear);
     DrawFront(t, Out(out_[0]));
     RenderUi(Out(out_[1]));
-    float p[8] = {paper_nits_, peak_nits_};
+    bool sdr = !fcip::Get().hdr_output;
+    float peak = sdr ? paper_nits_ : peak_nits_;
+    float p[8] = {paper_nits_, peak, sdr ? 1.0f : 0.0f};
     FullPass(kHdrHlsl, "vs", "hdr10", bb, {Src(out_[0]), Src(out_[1])}, p);
 }
 
