@@ -88,6 +88,12 @@ constexpr VkFormat kSmaaWeightFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kMotionFormat = VK_FORMAT_R16G16_SFLOAT;
 constexpr VkFormat kUpscaledFormat = VK_FORMAT_R16G16B16A16_SFLOAT;  // TAA's history
 constexpr VkFormat kAoFormat = VK_FORMAT_R16G16_SFLOAT;  // occlusion, view distance
+constexpr VkFormat kFogFormat = VK_FORMAT_R16G16B16A16_SFLOAT;  // in scatter, transmittance in a
+constexpr VkFormat kCausticsFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+constexpr VkFormat kShadeFormat = VK_FORMAT_R32_SFLOAT;
+
+// rect in a target of half its size
+RECT HalfRect(const RECT& r) { return {r.left >> 1, r.top >> 1, (r.right + 1) >> 1, (r.bottom + 1) >> 1}; }
 
 // kViewHlsl's passes over hlsl, as FullPass takes them: [1] reads a multisampled depth
 std::array<std::string, 2> ViewPasses(const std::string& hlsl) {
@@ -601,6 +607,7 @@ struct PipelineKey {
     uint32_t samples = 1;
     uint32_t topology = 0;  // VkPrimitiveTopology of the class
     uint32_t wireframe = 0;
+    uint32_t caustics = 0;  // colour 0 alone, dst * (1 + src)
 };
 
 // a frame's chunks of host memory of one kind, handed out in order and used again once the frame is done
@@ -1010,6 +1017,17 @@ private:
     Resolved* SunMap(uint32_t base);
     bool SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt);
     void Occlusion(const State& s, const OcclusionArgs& a);
+
+    // volumetric fog, clouds and caustics
+    void VolumetricFog(const State& s, const OcclusionArgs& a);
+    bool FogFlags(const State& s, ShaderOptions& opt);
+    Image* ShadeImage();
+    void VolumetricClouds(const State& s, const OcclusionArgs& a);
+    void Caustics(const State& s, const OcclusionArgs& a);
+    bool CausticsFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt);
+    Variant* CausticsVariant(const State& s, const ShaderOptions& ps_opt);
+    void DrawCausticsUnder(const State& s, const StateKey& k, const Bound& bound, const PipelineKey& pk,
+                           const ShaderOptions& ps_opt, VkPrimitiveTopology topo, uint32_t count, int32_t base_vertex);
     bool UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, uint32_t& count, uint32_t& min, uint32_t& max);
     bool UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max);
     void UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max);
@@ -1189,6 +1207,24 @@ private:
     Resolved* sun_[fcip::kSunMaps] = {};  // the sharper sun maps the draw's pixel shader reads
     SunPick sun_pick_;
     PassTarget ao_[2];  // raw, then blurred across
+    // volumetric fog: its medium at full size, the march and its blur at half; past its pass until kClearFogEnd the
+    // medium is read by draws into its target at fcip::kFogSlot
+    PassTarget fog_[3];
+    bool fog_near_ = false;
+    uint64_t fog_rt_key_ = 0;
+    bool fog_view_ = false;  // the draw's pixel shader reads the medium
+    bool fog_map_ = false;   // between kClearFogMap and kClearFogMapEnd
+    Image shade_;            // the terrain shade as last published
+    uint32_t shade_side_ = 0;
+    uint32_t shade_generation_ = 0;
+    PassTarget clouds_;  // the clouds' march at half size
+    // the caustics' light, past its pass read by the water's draws into its target at fcip::kCausticsSlot
+    PassTarget caustics_;
+    bool caustics_lit_ = false;    // drawn since the last kClearCaustics
+    bool caustics_water_ = false;  // between kClearCausticsWater and kClearCausticsDry
+    uint64_t caustics_rt_key_ = 0;
+    bool caustics_view_ = false;   // the draw's pixel shader reads the light
+    bool caustics_under_ = false;  // the draw is water showing no screen, lit under first
     Image smaa_area_;
     Image smaa_search_;
 
@@ -1365,6 +1401,8 @@ VulkanBackend::~VulkanBackend() {
         for (PassTarget* t : {&out_[0], &out_[1], &smaa_[0], &smaa_[1], &smaa_[2]}) DestroyImage(t->img);
         for (PassTarget* t : {&motion_.drawn, &motion_.done, &taa_.history[0], &taa_.history[1]}) DestroyImage(t->img);
         for (PassTarget* t : {&ao_[0], &ao_[1]}) DestroyImage(t->img);
+        for (PassTarget* t : {&fog_[0], &fog_[1], &fog_[2], &clouds_, &caustics_}) DestroyImage(t->img);
+        DestroyImage(shade_);
         DestroyImage(smaa_area_);
         DestroyImage(smaa_search_);
         for (auto& [key, p] : full_passes_) vkDestroyPipeline(device_, p, nullptr);
@@ -2651,7 +2689,16 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
         a.blendEnable = target && (b & 0x1FFF1FFF) != 0x00010001;
         a.colorWriteMask = target ? Bits(k.color_mask, 4 * i, 4) : 0;
     }
-    if (k.colors[kMotionTarget] != VK_FORMAT_UNDEFINED) {
+    if (k.caustics) {
+        for (VkPipelineColorBlendAttachmentState& a : blend) a = {};
+        blend[0].blendEnable = VK_TRUE;
+        blend[0].srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+        blend[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend[0].colorWriteMask = kAllChannels;
+    }
+    if (k.colors[kMotionTarget] != VK_FORMAT_UNDEFINED && !k.caustics) {
         VkPipelineColorBlendAttachmentState& m = blend[kMotionTarget];
         m.colorWriteMask = kAllChannels;
         // a blended draw's motion replaces what is behind only where its alpha covers (0 or 1 from the shader)
@@ -3127,6 +3174,12 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
         views[i] = view;
         samplers[i] = Sampler(b, fetch);
     }
+    auto pass_view = [&](uint32_t slot, PassTarget& t) {
+        Transition(t.img, kReadOnly);
+        views[slot] = t.img.view;
+    };
+    if (side == 1 && fog_view_) pass_view(fcip::kFogSlot, fog_[0]);
+    if (side == 1 && caustics_view_) pass_view(fcip::kCausticsSlot, caustics_);
     // the sharper sun maps the cascades read over the far one, an array of their own
     for (uint32_t i = 0; i < fcip::kSunMaps && side == 1; i++) {
         Image* sun = sun_[i] ? &sun_[i]->img : nullptr;
@@ -3181,6 +3234,8 @@ void VulkanBackend::FillKeyStates(const State& s, StateKey& k) const {
     k.depth_control = PipelineDepthControl(s.Reg(kRbDepthControl));
     uint32_t sr = s.Reg(kRbStencilRefMask);
     if (Bits(k.depth_control, 0, 1)) k.stencil = Bits(sr, 8, 8) | Bits(sr, 16, 8) << 8;
+    // the fog's own sun map takes every caster, both faces
+    if (fog_map_) k.su_mode &= ~3u;
     k.su_mode = s.Reg(kPaSuScModeCntl) & 0x9FFF;
     if (Bits(k.su_mode, 11, 2)) k.poly_scale = s.RegF(kPaSuPolyOffsetFrontScale);
 }
@@ -3571,6 +3626,10 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     bool sun = s.ps && SunCascade(s, s.ps->info, ps_opt);
     bool ocean = s.ps && !sun && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
                  PickOceanReflection(s.ps->info, resolve, ps_opt);
+    fog_view_ = FogFlags(s, ps_opt);
+    // the caustics take their own view and texture flag, so shadowed water takes them too
+    caustics_under_ = false;
+    caustics_view_ = s.ps && CausticsFlags(s, s.ps->info, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
     Variant* vs = EnsureVariant(s.vs, vs_opt);
@@ -3670,6 +3729,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         if (bound.rt) KeepShadowTarget(*bound.rt);
     }
     uint32_t query = BeginCountedDraw();
+    if (caustics_under_ && bound.rt) DrawCausticsUnder(s, k, bound, pk, ps_opt, topo, count, a.base_vertex);
     vkCmdDrawIndexed(cmd, count, 1, 0, a.base_vertex, 0);
     EndCountedDraw(query);
     binds_.valid = true;
@@ -3701,6 +3761,30 @@ void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], 
                           const Rect* rect) {
     if (flags & kClearOcclusion) {
         if (rect) Occlusion(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearFog) {
+        if (rect) VolumetricFog(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearFogEnd) {
+        fog_near_ = false;
+        return;
+    }
+    if (flags & kClearClouds) {
+        if (rect) VolumetricClouds(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearCaustics) {
+        if (rect) Caustics(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & (kClearCausticsWater | kClearCausticsDry)) {
+        caustics_water_ = (flags & kClearCausticsWater) != 0;
+        return;
+    }
+    if (flags & (kClearFogMap | kClearFogMapEnd)) {
+        fog_map_ = (flags & kClearFogMap) != 0;
         return;
     }
     if (flags & (kClearBlur | kClearBlurEnd)) {
@@ -4532,6 +4616,227 @@ void VulkanBackend::Occlusion(const State& s, const OcclusionArgs& a) {
     if (!ok) return;
     FullPass(passes, "vs", "occlusion_apply", Out(*rt), {depth, Src(ao_[1])}, c, kAoConstants, &rect,
              PassBlend::Occlusion);
+}
+
+// Volumetric fog, clouds and caustics
+
+void VulkanBackend::VolumetricFog(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    uint32_t hw = (w + 1) / 2;
+    uint32_t hh = (h + 1) / 2;
+    bool made = EnsurePassTarget(fog_[0], kFogFormat, w, h) && EnsurePassTarget(fog_[1], kFogFormat, hw, hh) &&
+                EnsurePassTarget(fog_[2], kFogFormat, hw, hh);
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (!made || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    FogView view = FogViewAt(a.method);
+    fcip::SunMaps maps = fcip::SunMapsDrawn();
+    Resolved* sun = view.shadowed && maps.fog_base ? SunMap(maps.fog_base) : nullptr;
+    Image* shade = view.shaded ? ShadeImage() : nullptr;
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = sun ? 1.0f : 0.0f;
+    c[17] = shade ? 1.0f : 0.0f;
+    std::copy(std::begin(view.sun), std::end(view.sun), c + 32);
+    std::copy(std::begin(view.height), std::end(view.height), c + 48);
+    std::copy(std::begin(view.sun_colour), std::end(view.sun_colour), c + 52);
+    std::copy(std::begin(view.terrain), std::end(view.terrain), c + 56);
+    std::memcpy(c + kFogIndoorConstants, &view.indoors, sizeof(view.indoors));
+    static const auto hlsl = ViewPasses(kFogHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    PassSrc depth = Src(*ds);
+    PassSrc sun_src = sun ? PassSrc{&sun->img, sun->img.view} : PassSrc{};
+    PassSrc shade_src = shade ? PassSrc{shade, shade->view} : PassSrc{};
+    RECT half = HalfRect(rect);
+    constexpr uint32_t n = kAoConstants;
+    // opt.zw: the blur's step
+    bool ok = FullPass(passes, "vs", "fog_march", Out(fog_[1]), {depth, {}, sun_src, shade_src}, c, n, &half);
+    c[18] = 1;
+    ok = ok && FullPass(passes, "vs", "fog_blur", Out(fog_[2]), {depth, Src(fog_[1])}, c, n, &half);
+    c[18] = 0;
+    c[19] = 1;
+    ok = ok && FullPass(passes, "vs", "fog_blur", Out(fog_[1]), {depth, Src(fog_[2])}, c, n, &half);
+    c[19] = 0;
+    ok = ok && FullPass(passes, "vs", "fog_medium", Out(fog_[0]), {depth, Src(fog_[1])}, c, n, &rect);
+    ok = ok && FullPass(passes, "vs", "fog_apply", Out(*rt), {depth, Src(fog_[0])}, c, n, &rect, PassBlend::Occlusion);
+    fog_near_ = ok;
+    fog_rt_key_ = rt->key;
+}
+
+// a draw into the fog's target past its pass takes the fog in its pixel shader, its views short of fcip::kFogSlot
+bool VulkanBackend::FogFlags(const State& s, ShaderOptions& opt) {
+    if (!fog_near_ || !s.ps || !(s.ps->info.exports & 1) || s.ps->info.textures.size() > fcip::kFogSlot) return false;
+    Target* rt = ColorTarget(s, 0, TargetHeight(s));
+    if (!rt || rt->key != fog_rt_key_) return false;
+    opt.tex_flags[fcip::kFogOut] = FogMode(s.Reg(kRbBlendControl0));
+    return true;
+}
+
+// the terrain shade, uploaded when a new one was published; null before the first
+Image* VulkanBackend::ShadeImage() {
+    TerrainShade shade;
+    uint32_t generation = TerrainShadeSince(shade_generation_, shade);
+    Image* have = shade_.image ? &shade_ : nullptr;
+    if (generation == shade_generation_) return have;
+    shade_generation_ = generation;
+    if (shade.heights.size() != size_t(shade.side) * shade.side || !shade.side) return have;
+    if (!shade_.image || shade_side_ != shade.side) {
+        Retire(shade_);
+        shade_side_ = 0;
+        if (!CreateImage(ImageDesc{kShadeFormat, shade.side, shade.side, kTextureUsage}, shade_)) {
+            LOGE("Vulkan: no %ux%u terrain shade", shade.side, shade.side);
+            return nullptr;
+        }
+        shade_side_ = shade.side;
+    }
+    size_t row = shade.side * sizeof(float);
+    UploadTransition(shade_, kCopyDest);
+    UploadLevel(shade_, 0, 0, reinterpret_cast<const uint8_t*>(shade.heights.data()), row, row * shade.side, 1);
+    UploadTransition(shade_, kReadOnly);
+    return &shade_;
+}
+
+// clouds marched at half size, then blended into the bound colour target where its depth holds only sky
+void VulkanBackend::VolumetricClouds(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    uint32_t hw = (w + 1) / 2;
+    uint32_t hh = (h + 1) / 2;
+    // never shrinks: the water's reflections and the camera's pass take turns each frame
+    bool made = EnsurePassTarget(clouds_, kFogFormat, std::max(hw, clouds_.w), std::max(hh, clouds_.h));
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (!made || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    CloudView view = CloudViewAt(a.method);
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = float(hw);
+    c[17] = float(hh);
+    std::copy(std::begin(view.to_world), std::end(view.to_world), c + 32);
+    std::copy(std::begin(view.sun), std::end(view.sun), c + 44);
+    std::copy(std::begin(view.sky), std::end(view.sky), c + 48);
+    std::copy(std::begin(view.sun_colour), std::end(view.sun_colour), c + 52);
+    std::copy(std::begin(view.weather), std::end(view.weather), c + 56);
+    static const auto hlsl = ViewPasses(kCloudHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    PassSrc depth = Src(*ds);
+    RECT half = HalfRect(rect);
+    constexpr uint32_t n = kAoConstants;
+    // the march's viewport covers half the target, which may be larger
+    PassOut march = Out(clouds_);
+    march.w = hw;
+    march.h = hh;
+    if (!FullPass(passes, "vs", "cloud_march", march, {depth}, c, n, &half)) return;
+    FullPass(passes, "vs", "cloud_apply", Out(*rt), {depth, Src(clouds_)}, c, n, &rect, PassBlend::Occlusion);
+}
+
+// the caustics' light over what the camera's pass drew so far, which the water's draws take; under the sea it goes
+// straight into the bound colour target
+void VulkanBackend::Caustics(const State& s, const OcclusionArgs& a) {
+    caustics_lit_ = false;
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    CausticsView view = CausticsViewAt(a.method);
+    if (!view.under && !EnsurePassTarget(caustics_, kCausticsFormat, w, h)) return;
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    Resolved* sun = view.light.shadowed ? SunMap(fcip::SunMapsDrawn().far_base) : nullptr;
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = sun ? 1.0f : 0.0f;
+    std::copy(std::begin(view.toward_sun), std::end(view.toward_sun), c + 20);
+    std::copy(std::begin(view.light.sun), std::end(view.light.sun), c + 32);
+    std::copy(std::begin(view.light.height), std::end(view.light.height), c + 48);
+    std::copy(std::begin(view.light.sun_colour), std::end(view.light.sun_colour), c + 52);
+    std::copy(std::begin(view.world_x), std::end(view.world_x), c + 56);
+    std::copy(std::begin(view.world_y), std::end(view.world_y), c + 60);
+    static const auto hlsl = ViewPasses(std::string(fcip::kCausticsFadeHlsl) + kCausticsHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    PassSrc depth = Src(*ds);
+    PassSrc sun_src = sun ? PassSrc{&sun->img, sun->img.view} : PassSrc{};
+    constexpr uint32_t n = kAoConstants;
+    if (view.under) {
+        // a UNORM target clamps a blend's source to 0, so light taken away is written whole: the alpha kept
+        FullPass(passes, "vs", "caustics_under", Out(*rt), {depth, {}, sun_src}, c, n, &rect, PassBlend::CausticsRgb);
+        return;
+    }
+    caustics_lit_ = FullPass(passes, "vs", "caustics_light", Out(caustics_), {depth, {}, sun_src}, c, n, &rect);
+    caustics_rt_key_ = rt->key;
+}
+
+// the water's draws into the caustics' target: the wide colour resolve they show behind them takes the light, or with
+// none, as lakes and rivers, the light goes under them first
+bool VulkanBackend::CausticsFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
+    if (!caustics_lit_ || !caustics_water_ || info.textures.size() > fcip::kCausticsSlot) return false;
+    Target* rt = ColorTarget(s, 0, TargetHeight(s));
+    if (!rt || rt->key != caustics_rt_key_) return false;
+    auto colour = [&](uint32_t i) -> Resolved* {
+        uint32_t fetch[6];
+        ReadFetch(s, info.textures[i].fetch, fetch);
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        Resolved* r = FindResolved(t, info.textures[i]);
+        return r && !DepthFormat(t.format) ? r : nullptr;
+    };
+    if (!PickCausticsScreen(info, colour, opt)) caustics_under_ = true;
+    return true;
+}
+
+// the water draw's pixel shader lighting what lies under it, null until it is made
+Variant* VulkanBackend::CausticsVariant(const State& s, const ShaderOptions& ps_opt) {
+    ShaderOptions opt = ps_opt;
+    opt.tex_flags[fcip::kCausticsOut] = fcip::kCausticsUnder;
+    Variant* v = EnsureVariant(s.ps, opt);
+    return v && (v->info.exports & 1) ? v : nullptr;
+}
+
+// water showing no screen: its triangles first multiply the caustics' light into what lies under them, depth tested as
+// the water without writing depth, colour 0 alone written
+void VulkanBackend::DrawCausticsUnder(const State& s, const StateKey& k, const Bound& bound, const PipelineKey& pk,
+                                      const ShaderOptions& ps_opt, VkPrimitiveTopology topo, uint32_t count,
+                                      int32_t base_vertex) {
+    Variant* under = CausticsVariant(s, ps_opt);
+    if (!under) return;
+    PipelineKey uk = pk;
+    uk.ps = under;
+    uk.alpha_to_coverage = 0;
+    uk.caustics = 1;
+    VkPipeline pipeline = EnsurePipeline(uk);
+    if (!pipeline) return;
+    VkCommandBuffer cmd = Cmd();
+    StateKey u = k;
+    u.depth_control &= ~4u;  // z write
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    SetDynamicState(s, u, bound, topo);
+    vkCmdDrawIndexed(cmd, count, 1, 0, base_vertex, 0);
+    // the water's own draw goes on from its own state
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, binds_.pipeline);
+    SetDynamicState(s, k, bound, topo);
 }
 
 // Motion vectors and TAA
