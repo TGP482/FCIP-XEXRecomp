@@ -594,9 +594,6 @@ D3D12_STREAM_OUTPUT_DESC CasterOutput(uint32_t stream) {
 
 uint64_t ResolvedKey(uint32_t base, uint64_t key) { return uint64_t(base) | key << 32; }
 
-constexpr uint32_t kPitchAlign = 80;         // EDRAM tile width a guest pitch rounds up to
-constexpr uint64_t kShadowIdleFrames = 120;  // shadow frames a shadow map may go unused before it is freed
-constexpr uint64_t kSideGrace = 8;           // presents the previous shadow side is still drawn after a change
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -845,7 +842,6 @@ private:
     bool FogFlags(const State& s, ShaderOptions& opt);
     bool CausticsFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt);
     bool BlurFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt);
-    uint8_t SoftShadow(uint32_t base, bool far_map) const;
     Resolved* SunMap(uint32_t base);
     void SunMapView(Resolved& r, D3D12_CPU_DESCRIPTOR_HANDLE at);
     void FillTextureView(const TextureBinding& b, const uint32_t fetch[6], D3D12_CPU_DESCRIPTOR_HANDLE at,
@@ -1289,22 +1285,9 @@ private:
     std::unordered_map<uint32_t, uint64_t> latest_;     // the ResolvedKey of the last resolve to each address
     std::unordered_map<uint32_t, Resolved> blocks_;     // by address: a resolve with the whole blocks it writes past
     Resolved* sun_[fcip::kSunMaps] = {};                // the sharper sun maps the draw's pixel shader reads
-    fcip::SunMaps sun_maps_;
-    uint32_t sun_samplers_ = 0;  // a bit per shadow sampler the far map is bound to
+    SunPick sun_pick_;
     fcip::OceanLook ocean_;  // the original Xbox ocean's look while OceanFlags flags a draw
-    // shadow map targets and their resolves by the shadow frame that last used them and their guest width: a new side,
-    // distance or vis area leaves some behind
-    struct ShadowUse {
-        uint64_t frame = 0;
-        uint32_t width = 0;
-    };
-    std::unordered_map<uint64_t, ShadowUse> shadow_targets_;
-    std::unordered_map<uint32_t, ShadowUse> shadow_resolves_;
-    uint64_t shadow_frame_ = 0;  // frames that drew a shadow map
-    bool shadow_drawn_ = false;
-    uint32_t shadow_side_ = 0;       // SunShadowSide at the last present
-    uint32_t last_shadow_side_ = 0;  // the one before, which frames recorded before the change still draw
-    uint64_t side_changed_ = 0;      // the present it changed at
+    ShadowMaps shadow_maps_;
     std::unordered_map<uint64_t, std::array<float, 4>> pending_clears_;  // colour clears of targets not made yet
     Resolved cpu_texels_;                               // a resolve at title size, for the CPU
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
@@ -2739,40 +2722,9 @@ Resolved* D3D12Backend::SunMap(uint32_t base) {
 // the sharper sun maps and the soft filter, with flags on each pixel shader fetch of a shadow map; false when the draw
 // reads no far sun map
 bool D3D12Backend::SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
-    fcip::SunMaps m = fcip::SunMapsDrawn();
-    uint32_t filter = fcip::Get().shadow_filter;
-    bool soft = filter == fcip::kFilterSoft || filter == fcip::kFilterPcss;
-    if ((!m.count && !soft) || info.textures.size() > fcip::kShadowOut) return false;
-    // a missing map would read zero depth: it and the coarser ones are left to the far map
-    Resolved* maps[fcip::kSunMaps] = {};
-    uint32_t count = 0;
-    for (; count < m.count; count++) {
-        maps[count] = SunMap(m.bases[count]);
-        if (!maps[count]) break;
-    }
-    if (!count && !soft) return false;
-    bool any = false;
-    uint32_t far_samplers = 0;
-    for (uint32_t i = 0; i < info.textures.size(); i++) {
-        const TextureBinding& b = info.textures[i];
-        // light i binds its map at sampler 5 + i (82501C70), the sun at 8: vis areas read theirs through any of them
-        if (b.dimension > 1) continue;
-        uint32_t fetch[6];
-        ReadFetch(s, b.fetch, fetch);
-        uint32_t base = xenos::DecodeTextureFetch(fetch).base;
-        bool far_map = m.far_base && base == m.far_base;
-        bool shadow_sampler = b.fetch >= fcip::kShadowFirstFetch && b.fetch <= fcip::kSunFetch;
-        if (far_map && shadow_sampler) far_samplers |= 1u << (b.fetch - fcip::kShadowFirstFetch);
-        if (soft) opt.tex_flags[i] |= SoftShadow(base, far_map);
-        any = any || (far_map && (count || soft));
-    }
-    if (!any) return false;
-    // which samplers hold the far map goes in a constant, so it makes no variant of its own
-    if (count) opt.tex_flags[fcip::kShadowOut] = fcip::kShadowCascades;
-    sun_samplers_ = far_samplers;
-    std::copy(std::begin(maps), std::end(maps), sun_);
-    sun_maps_ = m;
-    sun_maps_.count = count;
+    auto has = [&](uint32_t base) { return SunMap(base) != nullptr; };
+    if (!PickSunMaps(s, info, shadow_maps_, has, opt, sun_pick_)) return false;
+    for (uint32_t i = 0; i < sun_pick_.maps.count; i++) sun_[i] = SunMap(sun_pick_.maps.bases[i]);
     return true;
 }
 
@@ -2818,18 +2770,6 @@ bool D3D12Backend::BlurFlags(const State& s, const ShaderInfo& info, ShaderOptio
     if (scale <= 0) return false;
     blur_scale_ = scale;
     return true;
-}
-
-// the soft filter's flags on a fetch of the map at base, none when it is no shadow map
-uint8_t D3D12Backend::SoftShadow(uint32_t base, bool far_map) const {
-    auto map = shadow_resolves_.find(base);
-    if (map == shadow_resolves_.end()) return 0;
-    if (far_map && fcip::Get().shadow_filter == fcip::kFilterPcss) return fcip::kSunSoft | fcip::kSunPcss;
-    if (far_map) return fcip::kSunSoft;
-    uint8_t flags = fcip::kShadowSoft;
-    if (fcip::Get().shadow_filter == fcip::kFilterPcss) flags |= fcip::kSunPcss;
-    if (map->second.width < shadow_side_) flags |= fcip::kShadowHalf;
-    return flags;
 }
 
 void D3D12Backend::SunMapView(Resolved& r, D3D12_CPU_DESCRIPTOR_HANDLE at) {
@@ -3606,13 +3546,7 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     FillDrawConstants(s, bound, c);
     // the console's offset is in depth units, D3D12's constant bias on float depth scales with the depth
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
-    if (sun) {
-        c.ext[0] = float(sun_maps_.distance);
-        c.ext[1] = std::bit_cast<float>(sun_maps_.count | sun_samplers_ << fcip::kSunCountBits);
-        // both guest sides are multiples of 8 up to 8192: the far one's eighths whole, the near one's over 2048 below
-        c.ext[2] = float(sun_maps_.side / 8) + float(sun_maps_.near_side / 8) / 2048;
-        c.ext[3] = sun_maps_.depth_ratio;
-    }
+    if (sun) SunConstants(sun_pick_, c.ext);
     if (traced) std::copy(std::begin(ray_spread_), std::end(ray_spread_), c.ext);
     if (ocean) {
         c.ext[0] = ocean_.amount;
@@ -3638,7 +3572,6 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     if (bound.ds && ShadowWidth(bound.ds->width)) {
         KeepShadowTarget(*bound.ds);
         if (bound.rt) KeepShadowTarget(*bound.rt);
-        shadow_drawn_ = true;
     }
     if (depth_pass) {
         cl_->SetPipelineState(depth_pass);
@@ -5433,8 +5366,7 @@ ID3D12PipelineState* D3D12Backend::EnsureCausticsPass(const State& s, const Shad
 // world size at every shadow resolution, negative
 float D3D12Backend::RaySpread(uint32_t base, const fcip::SunMaps& sun) const {
     if (base == sun.far_base) return kRaySunSpread * sun.depth_ratio;
-    auto map = shadow_resolves_.find(base);
-    bool half = map != shadow_resolves_.end() && map->second.width < shadow_side_;
+    bool half = shadow_maps_.Half(base);
     return -kRayDisc / (half ? kStockSide / 2 : kStockSide);
 }
 
@@ -5503,10 +5435,9 @@ void D3D12Backend::Resolve(const State& s, const ResolveArgs& r) {
     }
     g_cpu.ran.notify_all();
     fcip::SunResolved(r.dst_base);
-    if (src && shadow_targets_.count(TargetMapKey(src->surface, src->depth, src->width, src->key))) {
-        shadow_resolves_[r.dst_base] = {shadow_frame_, src->width};
-        if (src->depth) BuildRayShadow(*src, r);
-    }
+    bool shadow = src && shadow_maps_.Resolve(TargetMapKey(src->surface, src->depth, src->width, src->key),
+                                              r.dst_base, src->width);
+    if (shadow && src->depth) BuildRayShadow(*src, r);
     if (src && r.clear) {
         ClearTarget(*src, r.clear, r.clear_color, r.clear_z, uint8_t(r.clear_stencil), nullptr, 0);
         ClearSpan(*src, r.clear, r.clear_color, r.clear_z, uint8_t(r.clear_stencil));
@@ -5562,42 +5493,17 @@ void D3D12Backend::DropTarget(uint64_t map_key) {
 }
 
 // a guest pitch a sun map side or half of it rounds to
-bool FitsSide(uint32_t width, uint32_t side) {
-    for (uint32_t s : {side, side / 2}) {
-        if (s && width >= s && width < s + kPitchAlign) return true;
-    }
-    return false;
-}
-
-// a shadow map pitch of the side now or, for frames recorded before the last change, the one before
-bool D3D12Backend::ShadowWidth(uint32_t width) const {
-    bool grace = presents_ - side_changed_ < kSideGrace;
-    return FitsSide(width, shadow_side_) || (grace && FitsSide(width, last_shadow_side_));
-}
+bool D3D12Backend::ShadowWidth(uint32_t width) const { return shadow_maps_.Width(width, presents_); }
 
 void D3D12Backend::KeepShadowTarget(const Target& t) {
-    shadow_targets_[TargetMapKey(t.surface, t.depth, t.width, t.key)] = {shadow_frame_, t.width};
+    shadow_maps_.Drew(TargetMapKey(t.surface, t.depth, t.width, t.key), t.width);
 }
 
-// shadow maps of a side the setting left, or that no shadow frame drew for a while; freed before the next frame
-// makes others, so two sides never share VRAM
+// shadow maps of a side the setting left, or that no shadow frame drew for a while
 void D3D12Backend::DropIdleShadowMaps() {
-    if (std::exchange(shadow_drawn_, false)) shadow_frame_++;
-    auto unused = [&](const ShadowUse& u) {
-        return shadow_frame_ - u.frame > kShadowIdleFrames || !FitsSide(u.width, shadow_side_);
-    };
-    size_t kept = shadow_targets_.size() + shadow_resolves_.size();
-    std::erase_if(shadow_targets_, [&](const auto& entry) {
-        if (!unused(entry.second)) return false;
-        DropTarget(entry.first);
-        return true;
-    });
-    std::erase_if(shadow_resolves_, [&](const auto& entry) {
-        if (!unused(entry.second)) return false;
-        DropResolved(entry.first);
-        return true;
-    });
-    if (shadow_targets_.size() + shadow_resolves_.size() == kept) return;
+    auto target = [&](uint64_t key) { DropTarget(key); };
+    auto resolve = [&](uint32_t base) { DropResolved(base); };
+    if (!shadow_maps_.Present(presents_, target, resolve)) return;
     Submit(true);
     for (Frame& f : frames_) f.garbage.clear();
 }
@@ -6161,11 +6067,6 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     next.views = 0;
     cl_->Reset(next.alloc.Get(), nullptr);
     Begin();
-    if (uint32_t side = fcip::SunShadowSide(); side != shadow_side_) {
-        last_shadow_side_ = shadow_side_;
-        shadow_side_ = side;
-        side_changed_ = presents_;
-    }
     DropIdleShadowMaps();
     caster_draws_.clear();
     gi_.draws.clear();

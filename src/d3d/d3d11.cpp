@@ -75,6 +75,7 @@ constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the 
 constexpr DXGI_FORMAT kSmaaEdgeFormat = DXGI_FORMAT_R8G8_UNORM;
 constexpr DXGI_FORMAT kSmaaWeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT;
+constexpr DXGI_FORMAT kAoFormat = DXGI_FORMAT_R16G16_FLOAT;  // occlusion, view distance
 constexpr DXGI_FORMAT kUpscaledFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // TAA's history
 constexpr uint64_t kSceneTarget = 1ull << 62;  // targets_ key bit of a target in the camera's pass, before TAA
 
@@ -457,8 +458,13 @@ private:
 
     // targets
     Target* EnsureTarget(const Edram& sf, bool depth, uint32_t width, uint32_t height);
+    // scale, less where w x h title pixels would pass the largest texture edge
+    float EdgeScale(float scale, uint32_t w, uint32_t h) const {
+        return std::min(scale, float(max_size_) / float(std::max(w, h)));
+    }
     void MakeTargetViews(Target& t);
     void DropTargets();
+    void DropTarget(uint64_t key);
     Target* ColorTarget(const State& s, uint32_t i, uint32_t height);
     Target* DepthTarget(const State& s, uint32_t height);
     uint32_t SpanTiles(const Target& t) const;
@@ -518,8 +524,9 @@ private:
     void Unbind();
 
     // resolves, copies and present
-    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces = 1);
-    void MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces);
+    Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                             uint32_t faces = 1);
+    void MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, float scale);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
@@ -549,7 +556,7 @@ private:
     bool EnsurePassTarget(PassTarget& t, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool FullPass(const char* hlsl, const char* vs, const char* ps, ID3D11RenderTargetView* rtv, uint32_t w,
                   uint32_t h, std::initializer_list<ID3D11ShaderResourceView*> src, const float* p,
-                  uint32_t floats = 8);
+                  uint32_t floats = 8, const RECT* rect = nullptr, ID3D11BlendState* blend = nullptr);
     bool EnsureSmaaLookups();
     ID3D11ShaderResourceView* Smaa(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h);
 
@@ -567,6 +574,15 @@ private:
     void ResolveTemporal(Target& scene, Target& out);
     void DrawUpscaled(ID3D11ShaderResourceView* src, uint32_t taps, Target& out);
     bool DrawSharpened(ID3D11ShaderResourceView* src, Target& scene, Target& out);
+
+    // shadow maps, the sun's cascades and ambient occlusion
+    bool ShadowWidth(uint32_t width) const { return shadow_maps_.Width(width, presents_); }
+    void KeepShadowTarget(const Target& t) { shadow_maps_.Drew(t.key, t.width); }
+    void DropIdleShadowMaps();
+    Resolved* SunMap(uint32_t base);
+    bool SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt);
+    void Occlusion(const State& s, const OcclusionArgs& a);
+    ID3D11BlendState* OcclusionBlend();
 
     // F3 capture under XEX_CAPTURE_DIR, else captures beside the exe: the next frame's draws listed, each target
     // saved as the frame leaves it
@@ -710,6 +726,11 @@ private:
         uint64_t last = 0;  // the present the history was last written for
     } taa_;
     float jitter_[2] = {};  // the scene's offset in its pixels
+    ShadowMaps shadow_maps_;
+    Resolved* sun_[fcip::kSunMaps] = {};  // the sharper sun maps the draw's pixel shader reads
+    SunPick sun_pick_;
+    PassTarget ao_[2];  // raw, then blurred across
+    ComPtr<ID3D11BlendState> ao_blend_;
 
     // each stage's last variant, found again without a hash, vertex then pixel
     struct LastVariant {
@@ -1002,7 +1023,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     t.samples = HostSamples(sf.samples);
     t.width = width;
     t.height = std::max(height, old.height);
-    t.scale = scale_;
+    t.scale = EdgeScale(scale_, t.width, t.height);
     t.fmt = depth ? kDepthFormat : ColorFormat(sf.format);
     t.w = uint32_t(std::ceil(t.width * t.scale));
     t.h = uint32_t(std::ceil(t.height * t.scale));
@@ -1072,6 +1093,15 @@ uint32_t D3D11Backend::Samples(uint32_t want) {
     while (n > 1 && !std::all_of(std::begin(kFormats), std::end(kFormats), has)) n /= 2;
     LOGR("D3D11: MSAA %ux (asked %u)", n, want);
     return n;
+}
+
+// a target freed alone; a view of it may still be bound
+void D3D11Backend::DropTarget(uint64_t key) {
+    auto t = targets_.find(key);
+    if (t == targets_.end()) return;
+    span_clears_.erase(&t->second);
+    if (cap_rt_ == &t->second) cap_rt_ = nullptr;
+    targets_.erase(t);
 }
 
 void D3D11Backend::DropTargets() {
@@ -1664,6 +1694,10 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
         uint32_t slot = i < info.sampler_slots.size() ? info.sampler_slots[i] : i;
         if (slot < kDxbcSamplers && !samplers[slot]) samplers[slot] = Sampler(b, fetch);
     }
+    // the sharper sun maps the cascades read over the far one
+    for (uint32_t i = 0; i < fcip::kSunMaps && side == 1; i++) {
+        if (sun_[i]) views[fcip::kSunFirstSlot + i] = sun_[i]->srv.Get();
+    }
     Binds& last = binds_;
     if (!last.valid || std::memcmp(last.views[side], views, sizeof(views)) != 0) {
         std::memcpy(last.views[side], views, sizeof(views));
@@ -1968,7 +2002,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         ReadFetch(s, s.ps->info.textures[i].fetch, fetch);
         return FindResolved(xenos::DecodeTextureFetch(fetch), s.ps->info.textures[i]);
     };
-    bool ocean = s.ps && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
+    std::fill(std::begin(sun_), std::end(sun_), nullptr);
+    bool sun = s.ps && SunCascade(s, s.ps->info, ps_opt);
+    bool ocean = s.ps && !sun && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
                  PickOceanReflection(s.ps->info, resolve, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
@@ -2028,6 +2064,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     TitleDrawConstants(s, bound.w, bound.h, bound.scale, c);
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
+    if (sun) SunConstants(sun_pick_, c.ext);
     if (ocean) {
         c.ext[0] = ocean_.amount;
         c.ext[1] = ocean_.pivot;
@@ -2055,6 +2092,10 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     if (Latch(binds_.vs, vso)) ctx_->VSSetShader(vso, nullptr, 0);
     if (Latch(binds_.ps, pso)) ctx_->PSSetShader(pso, nullptr, 0);
     if (Latch(binds_.topology, topo)) ctx_->IASetPrimitiveTopology(topo);
+    if (bound.ds && ShadowWidth(bound.ds->width)) {
+        KeepShadowTarget(*bound.ds);
+        if (bound.rt) KeepShadowTarget(*bound.rt);
+    }
     Unmap();
     ctx_->DrawIndexed(count, 0, a.base_vertex);
     binds_.valid = true;
@@ -2084,6 +2125,10 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
 void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                          const Rect* rect) {
+    if (flags & kClearOcclusion) {
+        if (rect) Occlusion(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
     if (flags & (kClearBlur | kClearBlurEnd)) {
         blur_ = (flags & kClearBlur) != 0;
         return;
@@ -2155,7 +2200,7 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, r.dst_faces);
+        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
         dst.copied = -1;
         if (dst.tex) {
             CopyResolve(*src, dst, r);
@@ -2166,6 +2211,8 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
         if (!std::exchange(logged, true)) LOGR("D3D11: resolve to format %u left out", r.dst_format);
     }
     ResolveRan(r.dst_base, [&] { return ReadCopyOf(r.dst_base); });
+    fcip::SunResolved(r.dst_base);
+    if (src) shadow_maps_.Resolve(src->key, r.dst_base, src->width);
     // the copy clears only the rect it copied, as a title resolving tile by tile needs
     if (src && r.clear) {
         const Rect& c = r.rect;
@@ -2183,15 +2230,17 @@ bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
-Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
+                                       uint32_t faces) {
     constexpr size_t kSpares = 2;
+    scale = EdgeScale(scale, w, h);
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale_)) return dst;
+    if (Fits(dst, format, w, h, faces, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
-        if (it->second.scale != scale_) {
+        if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale_)) {
+        } else if (Fits(it->second, format, w, h, faces, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -2202,21 +2251,22 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
         spare_resolved_.emplace(key, std::move(dst));
         dst = {};
     }
-    MakeResolved(dst, format, w, h, faces);
+    MakeResolved(dst, format, w, h, faces, scale);
     return dst;
 }
 
-// a resolve's texture at the render scale, with a view a face
-void D3D11Backend::MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces) {
+// a resolve's texture at scale host texels a title texel, with a view a face
+void D3D11Backend::MakeResolved(Resolved& dst, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces,
+                                float scale) {
     dst = {};
     dst.format = format;
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
-    dst.scale = scale_;
+    dst.scale = scale;
     D3D11_TEXTURE2D_DESC d{};
-    d.Width = std::max(uint32_t(std::ceil(w * scale_)), 1u);
-    d.Height = std::max(uint32_t(std::ceil(h * scale_)), 1u);
+    d.Width = std::max(uint32_t(std::ceil(w * scale)), 1u);
+    d.Height = std::max(uint32_t(std::ceil(h * scale)), 1u);
     d.MipLevels = 1;
     d.ArraySize = faces;
     d.Format = format;
@@ -2281,7 +2331,7 @@ void D3D11Backend::CopyOnHost(const CopyArgs& c, const xenos::TextureFetch& src,
     if (sr.x2 <= sr.x1 || sr.y2 <= sr.y1) sr = {0, 0, int32_t(src.width), int32_t(src.height)};
     Rect dr = c.dst_rect;
     if (dr.x2 <= dr.x1 || dr.y2 <= dr.y1) dr = {0, 0, int32_t(dst.width), int32_t(dst.height)};
-    Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height);
+    Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height, from->second.scale);
     out.copied = int32_t(dst.format);
     if (out.tex) CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
 }
@@ -2297,10 +2347,11 @@ void D3D11Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     c.opts[1] = 1;  // alpha kept
     c.opts[2] = 1;  // one tap
     c.opts[3] = 1;
-    float dw = (dst.x2 - dst.x1) * scale_;
-    float dh = (dst.y2 - dst.y1) * scale_;
-    D3D11_VIEWPORT vp{dst.x1 * scale_, dst.y1 * scale_, dw, dh, 0, 1};
-    RECT sc{0, 0, LONG(std::ceil(to.width * scale_)), LONG(std::ceil(to.height * scale_))};
+    float ts = to.scale;
+    float dw = (dst.x2 - dst.x1) * ts;
+    float dh = (dst.y2 - dst.y1) * ts;
+    D3D11_VIEWPORT vp{dst.x1 * ts, dst.y1 * ts, dw, dh, 0, 1};
+    RECT sc{0, 0, LONG(std::ceil(to.width * ts)), LONG(std::ceil(to.height * ts))};
     RunPass(Pass::Blit, to.rtv[0].Get(), from.srv.Get(), c, vp, sc);
 }
 
@@ -2318,7 +2369,8 @@ void D3D11Backend::KeepBlocks(Target& src, Resolved& dst, const ResolveArgs& r) 
     Resolved& block = blocks_[r.dst_base];
     width = std::max(width, block.width);
     height = std::max(height, block.height);
-    if (!Fits(block, dst.format, width, height, 1, scale_)) MakeResolved(block, dst.format, width, height, 1);
+    float scale = EdgeScale(dst.scale, width, height);
+    if (!Fits(block, dst.format, width, height, 1, scale)) MakeResolved(block, dst.format, width, height, 1, scale);
     if (!block.tex) return;
     // the texture over what earlier resolves left past it, then this resolve's blocks
     ctx_->CopySubresourceRegion(block.tex.Get(), 0, 0, 0, 0, dst.tex.Get(), 0, nullptr);
@@ -2398,13 +2450,14 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     if (!EnsurePass(pass)) return;
     // source in its own host pixels; destination in whole host pixels by HostRect's rule, so tiled resolves meet
     float ss = src.scale;
-    float k = ss / scale_;
+    float ds = dst.scale;
+    float k = ss / ds;
     Rect span{r.dst_x, r.dst_y, r.dst_x + r.rect.x2 - r.rect.x1, r.dst_y + r.rect.y2 - r.rect.y1};
-    RECT to = HostRect(span, scale_);
+    RECT to = HostRect(span, ds);
     float bias = src.depth ? 1.0f : std::exp2(float(r.exp_bias));
     PassConstants c;
-    c.rect[0] = r.rect.x1 * ss + (to.left - r.dst_x * scale_) * k;
-    c.rect[1] = r.rect.y1 * ss + (to.top - r.dst_y * scale_) * k;
+    c.rect[0] = r.rect.x1 * ss + (to.left - r.dst_x * ds) * k;
+    c.rect[1] = r.rect.y1 * ss + (to.top - r.dst_y * ds) * k;
     c.rect[2] = (to.right - to.left) * k;
     c.rect[3] = (to.bottom - to.top) * k;
     c.opts[0] = float(src.samples);
@@ -2412,7 +2465,7 @@ void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r)
     c.opts[3] = bias;
     c.swizzle[0] = r.swap && !src.depth ? kRedBlueSwizzle : kIdentitySwizzle;
     D3D11_VIEWPORT vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
-    RECT sc{0, 0, LONG(std::ceil(dst.width * scale_)), LONG(std::ceil(dst.height * scale_))};
+    RECT sc{0, 0, LONG(std::ceil(dst.width * ds)), LONG(std::ceil(dst.height * ds))};
     RunPass(pass, dst.rtv[std::min(r.dst_face, dst.faces - 1)].Get(), src.srv.Get(), c, vp, sc);
 }
 
@@ -2583,6 +2636,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     frame_++;
     HashAhead();
     frame_textures_.clear();
+    DropIdleShadowMaps();
     WaitFrame(uint32_t(frame_ % kFrames));
     if (texturedumper::Update()) ReleasePackTextures();
     latency::Executed();
@@ -2634,10 +2688,11 @@ bool D3D11Backend::EnsurePassTarget(PassTarget& t, DXGI_FORMAT fmt, uint32_t w, 
     return true;
 }
 
-// one triangle over w x h: floats of p in b1, src from t0, s0 linear and s1 point, both clamped
+// one triangle over w x h within rect, blended by blend: floats of p in b1, src from t0, s0 linear and s1 point, both
+// clamped
 bool D3D11Backend::FullPass(const char* hlsl, const char* vs, const char* ps, ID3D11RenderTargetView* rtv, uint32_t w,
                             uint32_t h, std::initializer_list<ID3D11ShaderResourceView*> src, const float* p,
-                            uint32_t floats) {
+                            uint32_t floats, const RECT* rect, ID3D11BlendState* blend) {
     const void* names[3] = {hlsl, vs, ps};
     FullShaders& s = full_passes_[Hash64(names, sizeof(names))];
     if (s.failed) return false;
@@ -2650,12 +2705,13 @@ bool D3D11Backend::FullPass(const char* hlsl, const char* vs, const char* ps, ID
                    FAILED(dev_->CreatePixelShader(pc.data(), pc.size(), nullptr, &s.ps));
         if (s.failed) return false;
     }
+    uint32_t bytes = (floats * 4 + kCbAlign - 1) / kCbAlign * kCbAlign;
     Reserve(consts_, kDrawConsts);
-    Alloc a = Upload(consts_, kCbAlign, kCbAlign);
-    if (a.cpu) std::memcpy(a.cpu, p, std::min<size_t>(floats, kCbAlign / 4) * sizeof(float));
+    Alloc a = Upload(consts_, bytes, kCbAlign);
+    if (a.cpu) std::memcpy(a.cpu, p, floats * sizeof(float));
     Unmap();
     UINT first = a.offset / 16;
-    UINT count = kCbAlign / 16;
+    UINT count = bytes / 16;
     ctx_->VSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
     ctx_->PSSetConstantBuffers1(1, 1, consts_.buffer.GetAddressOf(), &first, &count);
     ctx_->VSSetShader(s.vs.Get(), nullptr, 0);
@@ -2668,10 +2724,10 @@ bool D3D11Backend::FullPass(const char* hlsl, const char* vs, const char* ps, ID
     ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx_->RSSetState(pass_raster_.Get());
     D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
-    RECT sc{0, 0, LONG(w), LONG(h)};
+    RECT sc = rect ? *rect : RECT{0, 0, LONG(w), LONG(h)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &sc);
-    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ctx_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
     ctx_->OMSetDepthStencilState(pass_depth_[0].Get(), 0);
     ctx_->Draw(3, 0);
     ID3D11ShaderResourceView* none[8] = {};
@@ -2721,6 +2777,76 @@ ID3D11ShaderResourceView* D3D11Backend::Smaa(ID3D11ShaderResourceView* src, uint
                        {smaa_[0].srv.Get(), smaa_area_.Get(), smaa_search_.Get()}, p) &&
               FullPass(passes, "vs_blend", "smaa_blend", smaa_[2].rtv.Get(), w, h, {src, smaa_[1].srv.Get()}, p);
     return ok ? smaa_[2].srv.Get() : nullptr;
+}
+
+// Shadow maps and ambient occlusion
+
+// shadow maps of a side the setting left, or that no shadow frame drew for a while
+void D3D11Backend::DropIdleShadowMaps() {
+    auto target = [&](uint64_t key) { DropTarget(key); };
+    auto resolve = [&](uint32_t base) { DropResolved(base); };
+    if (!shadow_maps_.Present(presents_, target, resolve)) return;
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+    Unbind();
+}
+
+Resolved* D3D11Backend::SunMap(uint32_t base) {
+    auto map = resolved_.find(ResolvedKey(base, 0));
+    return map != resolved_.end() && map->second.srv ? &map->second : nullptr;
+}
+
+// the sharper sun maps over the far one and the soft filter, PickSunMaps'
+bool D3D11Backend::SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
+    auto has = [&](uint32_t base) { return SunMap(base) != nullptr; };
+    if (!PickSunMaps(s, info, shadow_maps_, has, opt, sun_pick_)) return false;
+    for (uint32_t i = 0; i < sun_pick_.maps.count; i++) sun_[i] = SunMap(sun_pick_.maps.bases[i]);
+    return true;
+}
+
+// multiplies occlusion from the bound depth into the bound colour target; RTAO without ray tracing is GTAO
+void D3D11Backend::Occlusion(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    if (!EnsurePassTarget(ao_[0], kAoFormat, w, h) || !EnsurePassTarget(ao_[1], kAoFormat, w, h)) return;
+    ID3D11BlendState* blend = OcclusionBlend();
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (!blend || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    static const std::string hlsl = std::string(kViewHlsl) + kAoHlsl;
+    static const std::string hlsl_ms = "#define MS 1\n" + hlsl;
+    const char* passes = ds->samples > 1 ? hlsl_ms.c_str() : hlsl.c_str();
+    const char* entry = a.method == kAoSsao ? "occlusion" : "gtao";
+    ID3D11ShaderResourceView* depth = ds->srv.Get();
+    // opt.zw: the blur's step
+    bool ok = FullPass(passes, "vs", entry, ao_[0].rtv.Get(), w, h, {depth}, c, kAoConstants, &rect);
+    c[18] = 1;
+    ok = ok && FullPass(passes, "vs", "occlusion_blur", ao_[1].rtv.Get(), w, h, {depth, ao_[0].srv.Get()}, c,
+                        kAoConstants, &rect);
+    c[18] = 0;
+    c[19] = 1;
+    if (!ok) return;
+    FullPass(passes, "vs", "occlusion_apply", rt->rtv.Get(), w, h, {depth, ao_[1].srv.Get()}, c, kAoConstants, &rect,
+             blend);
+}
+
+// dst = dst * src.a + src; the alpha the game's blends read stays
+ID3D11BlendState* D3D11Backend::OcclusionBlend() {
+    if (ao_blend_) return ao_blend_.Get();
+    D3D11_BLEND_DESC d{};
+    d.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
+                         D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    dev_->CreateBlendState(&d, &ao_blend_);
+    return ao_blend_.Get();
 }
 
 // Motion vectors and TAA

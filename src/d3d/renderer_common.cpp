@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/render_pass.h"
+#include "common/settings.h"
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 
@@ -237,6 +238,90 @@ MotionMatch MatchMotion(MotionHistory& history, const State& s, const DrawArgs& 
     m.mode = m.last ? 1 : 0;
     if (!m.last && attached) m.mode = 3;
     return m;
+}
+
+bool FitsSide(uint32_t width, uint32_t side) {
+    for (uint32_t s : {side, side / 2}) {
+        if (s && width >= s && width < s + kPitchAlign) return true;
+    }
+    return false;
+}
+
+bool ShadowMaps::Width(uint32_t width, uint64_t presents) const {
+    bool grace = presents - changed_ < kSideGrace;
+    return FitsSide(width, side_) || (grace && FitsSide(width, last_side_));
+}
+
+bool ShadowMaps::Resolve(uint64_t key, uint32_t base, uint32_t width) {
+    if (!targets_.count(key)) return false;
+    resolves_[base] = {frame_, width};
+    return true;
+}
+
+bool ShadowMaps::Half(uint32_t base) const {
+    auto map = resolves_.find(base);
+    return map != resolves_.end() && map->second.width < side_;
+}
+
+uint8_t ShadowMaps::SoftFlags(uint32_t base, bool far_map) const {
+    if (!resolves_.count(base)) return 0;
+    bool pcss = fcip::Get().shadow_filter == fcip::kFilterPcss;
+    if (far_map) return pcss ? fcip::kSunSoft | fcip::kSunPcss : fcip::kSunSoft;
+    uint8_t flags = fcip::kShadowSoft;
+    if (pcss) flags |= fcip::kSunPcss;
+    if (Half(base)) flags |= fcip::kShadowHalf;
+    return flags;
+}
+
+void ShadowMaps::TakeSide(uint64_t presents) {
+    uint32_t side = fcip::SunShadowSide();
+    if (side == side_) return;
+    last_side_ = side_;
+    side_ = side;
+    changed_ = presents;
+}
+
+bool PickSunMaps(const State& s, const ShaderInfo& info, const ShadowMaps& shadows,
+                 const std::function<bool(uint32_t)>& has, ShaderOptions& opt, SunPick& pick) {
+    fcip::SunMaps m = fcip::SunMapsDrawn();
+    uint32_t filter = fcip::Get().shadow_filter;
+    bool soft = filter == fcip::kFilterSoft || filter == fcip::kFilterPcss;
+    if ((!m.count && !soft) || info.textures.size() > fcip::kShadowOut) return false;
+    // a missing map would read zero depth: it and the coarser ones are left to the far map
+    uint32_t count = 0;
+    while (count < m.count && has(m.bases[count])) count++;
+    if (!count && !soft) return false;
+    bool any = false;
+    uint32_t far_samplers = 0;
+    for (uint32_t i = 0; i < info.textures.size(); i++) {
+        const TextureBinding& b = info.textures[i];
+        // light i binds its map at sampler 5 + i (82501C70), the sun at 8: vis areas read theirs through any of them
+        if (b.dimension > 1) continue;
+        uint32_t fetch[6];
+        ReadFetch(s, b.fetch, fetch);
+        uint32_t base = xenos::DecodeTextureFetch(fetch).base;
+        bool far_map = m.far_base && base == m.far_base;
+        bool shadow_sampler = b.fetch >= fcip::kShadowFirstFetch && b.fetch <= fcip::kSunFetch;
+        if (far_map && shadow_sampler) far_samplers |= 1u << (b.fetch - fcip::kShadowFirstFetch);
+        if (soft) opt.tex_flags[i] |= shadows.SoftFlags(base, far_map);
+        any = any || (far_map && (count || soft));
+    }
+    if (!any) return false;
+    // which samplers hold the far map goes in a constant, so it makes no variant of its own
+    if (count) opt.tex_flags[fcip::kShadowOut] = fcip::kShadowCascades;
+    pick.maps = m;
+    pick.maps.count = count;
+    pick.samplers = far_samplers;
+    return true;
+}
+
+void SunConstants(const SunPick& pick, float ext[4]) {
+    const fcip::SunMaps& m = pick.maps;
+    ext[0] = float(m.distance);
+    ext[1] = std::bit_cast<float>(m.count | pick.samplers << fcip::kSunCountBits);
+    // both guest sides are multiples of 8 up to 8192: the far one's eighths whole, the near one's over 2048 below
+    ext[2] = float(m.side / 8) + float(m.near_side / 8) / 2048;
+    ext[3] = m.depth_ratio;
 }
 
 void WriteTitleTexels(const uint8_t* p, uint32_t row_pitch, uint32_t w, uint32_t h, const xenos::TextureFetch& t) {

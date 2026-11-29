@@ -6,6 +6,9 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <unordered_map>
+#include <utility>
 
 #include "common/render_pass.h"
 #include "d3d/motion.h"
@@ -127,6 +130,78 @@ struct MotionMatch {
     bool placed = false;
 };
 MotionMatch MatchMotion(MotionHistory& history, const State& s, const DrawArgs& a, const ShaderInfo& vs);
+
+constexpr uint32_t kPitchAlign = 80;         // EDRAM tile width a guest pitch rounds up to
+constexpr uint64_t kShadowIdleFrames = 120;  // shadow frames a shadow map may go unused before it is freed
+constexpr uint64_t kSideGrace = 8;           // presents the previous shadow side is still drawn after a change
+// a guest width of a shadow map of side, or of half of it inside a vis area
+bool FitsSide(uint32_t width, uint32_t side);
+
+// shadow map targets and their resolves by the shadow frame that last used them and their guest width: a new side,
+// distance or vis area leaves some behind
+class ShadowMaps {
+public:
+    // a shadow map pitch of the side now or, for frames recorded before the last change, the one before
+    bool Width(uint32_t width, uint64_t presents) const;
+    // a shadow map draw into the target at key
+    void Drew(uint64_t key, uint32_t width) {
+        targets_[key] = {frame_, width};
+        drawn_ = true;
+    }
+    // a resolve from the target at key to base, kept when that target is a shadow map's; true then
+    bool Resolve(uint64_t key, uint32_t base, uint32_t width);
+    // the resolve at base is a shadow map drawn as one of four inside a vis area
+    bool Half(uint32_t base) const;
+    // the soft filter's flags on a fetch of the map at base, none when it is no shadow map
+    uint8_t SoftFlags(uint32_t base, bool far_map) const;
+    // at each present: the setting's side, then the maps of a side it left or that no shadow frame drew for a while,
+    // through drop_target(key) and drop_resolved(base), freed before the next frame makes others so two sides never
+    // share VRAM; false when none went
+    template <class DropTarget, class DropResolved>
+    bool Present(uint64_t presents, DropTarget drop_target, DropResolved drop_resolved) {
+        TakeSide(presents);
+        if (std::exchange(drawn_, false)) frame_++;
+        auto unused = [&](const Use& u) { return frame_ - u.frame > kShadowIdleFrames || !FitsSide(u.width, side_); };
+        size_t kept = targets_.size() + resolves_.size();
+        std::erase_if(targets_, [&](const auto& entry) {
+            if (!unused(entry.second)) return false;
+            drop_target(entry.first);
+            return true;
+        });
+        std::erase_if(resolves_, [&](const auto& entry) {
+            if (!unused(entry.second)) return false;
+            drop_resolved(entry.first);
+            return true;
+        });
+        return targets_.size() + resolves_.size() != kept;
+    }
+
+private:
+    struct Use {
+        uint64_t frame = 0;
+        uint32_t width = 0;
+    };
+    void TakeSide(uint64_t presents);
+    std::unordered_map<uint64_t, Use> targets_;
+    std::unordered_map<uint32_t, Use> resolves_;
+    uint64_t frame_ = 0;  // frames that drew a shadow map
+    bool drawn_ = false;
+    uint32_t side_ = 0;       // SunShadowSide at the last present
+    uint32_t last_side_ = 0;  // the one before, which frames recorded before the change still draw
+    uint64_t changed_ = 0;    // the present it changed at
+};
+
+// the sun maps a draw's pixel shader reads
+struct SunPick {
+    fcip::SunMaps maps;     // count: the sharper maps it reads
+    uint32_t samplers = 0;  // a bit per shadow sampler the far map is bound to
+};
+// the sharper sun maps and the soft filter, with flags on each pixel shader fetch of a shadow map; has(base) is whether
+// a sharper map's resolve is held. False when the draw reads no far sun map
+bool PickSunMaps(const State& s, const ShaderInfo& info, const ShadowMaps& shadows,
+                 const std::function<bool(uint32_t)>& has, ShaderOptions& opt, SunPick& pick);
+// g_ext of a draw reading the sun maps, as EmitSunMaps takes it
+void SunConstants(const SunPick& pick, float ext[4]);
 
 // mode 1 to 3: identity + shift * (identity - simulate)
 std::array<float, 9> ColourBlindMatrix(uint32_t mode);
