@@ -595,6 +595,7 @@ PPC_EXTERN_FUNC(GUEST_ORIG(CAimHelper_TurnSpeeds));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_UpdateLookBones));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_UpdateView));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_ProcessView));
+PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_Destruct));
 PPC_EXTERN_FUNC(GUEST_ORIG(CScriptObjectGame_HideHud));
 PPC_EXTERN_FUNC(GUEST_ORIG(CScriptObjectGame_ShowHud));
 
@@ -796,6 +797,13 @@ PPC_FUNC(GUEST(CPlayer_ProcessView)) {
     g_slot_players[client.slot] = player;
     if (KeysClient(client)) g_local_player = player;
     GUEST_ORIG(CPlayer_ProcessView)(ctx, base);
+}
+
+// (this) a checkpoint reload frees the player before the new one's first ProcessView
+PPC_FUNC(GUEST(CPlayer_Destruct)) {
+    uint32_t player = uint32_t(ctx.r[3]);
+    g_local_player.compare_exchange_strong(player, 0);
+    GUEST_ORIG(CPlayer_Destruct)(ctx, base);
 }
 
 // scenes hide the HUD with HideHud and bring it back with ShowHud, so the toggle must not undo them
