@@ -1159,6 +1159,8 @@ private:
     };
     std::unordered_map<uint32_t, ReadRing> read_rings_;
     std::unordered_map<uint32_t, Resolved> blocks_;  // by address: a resolve with the whole blocks it writes past
+    bool blur_ = false;  // between kClearBlur and kClearBlurEnd
+    fcip::OceanLook ocean_;  // the original Xbox ocean's look while it flags a draw
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
     std::vector<Variant*> moduled_;  // variants holding this device's modules
     uint64_t pipelines_made_ = 0;
@@ -3440,6 +3442,16 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     ShaderOptions ps_opt;
     ps_opt.vpos_reg = s.link.vpos_reg;
     ps_opt.alpha_test = Bits(s.Reg(kRbColorControl), 3, 1) && Bits(s.Reg(kRbColorControl), 0, 3) != 7;
+    // FCIP's flags on the pixel shader's fetches of resolves
+    auto resolve = [&](uint32_t i) {
+        uint32_t fetch[6];
+        ReadFetch(s, s.ps->info.textures[i].fetch, fetch);
+        return FindResolved(xenos::DecodeTextureFetch(fetch), s.ps->info.textures[i]);
+    };
+    bool ocean = s.ps && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
+                 PickOceanReflection(s.ps->info, resolve, ps_opt);
+    bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
+    float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
@@ -3477,6 +3489,11 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     TitleDrawConstants(s, bound.w, bound.h, bound.scale, c);
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
+    if (ocean) {
+        c.ext[0] = ocean_.amount;
+        c.ext[1] = ocean_.pivot;
+    }
+    if (blur > 0) c.ext[0] = blur;
     BindConstants(s, c);
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return;
@@ -3539,7 +3556,11 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
 // D3D Clear, within the scissor: a whole target clear also clears the targets its EDRAM range holds
 void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                           const Rect* rect) {
-    // FCIP's passes ride in marker clears, which this renderer leaves out
+    if (flags & (kClearBlur | kClearBlurEnd)) {
+        blur_ = (flags & kClearBlur) != 0;
+        return;
+    }
+    // FCIP's other passes ride in marker clears, which this renderer leaves out
     if (flags & ~(kClearColors | kClearZ | kClearStencil)) return;
     g_perf.clears++;
     uint32_t height = TargetHeight(s);
