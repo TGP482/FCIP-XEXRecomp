@@ -69,6 +69,8 @@ std::string VariantHlsl(ShaderStage stage, const uint32_t* code, size_t dwords, 
     return hlsl;
 }
 
+namespace {
+
 // a translation of the title's microcode for one set of options
 struct Variant {
     ShaderInfo info;
@@ -81,11 +83,8 @@ struct Variant {
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
 };
 
-struct Shader {
-    ShaderStage stage;
-    std::vector<uint32_t> code;
-    uint64_t hash = 0;  // of code
-    ShaderInfo info;  // default options: what the title's Direct3D links and fetches by
+// the variants this renderer built for a shader, and what its draws need to know of it
+struct DxilShader final : ShaderHost {
     std::unordered_map<uint64_t, std::unique_ptr<Variant>> variants;
     ShaderOptions last_opt;  // the last variant asked for, found again without a hash
     Variant* last = nullptr;
@@ -94,7 +93,7 @@ struct Shader {
     bool ambient = false;          // reads the ambient its draw is lit by, fcip::kPsAmbient or fcip::kVsAmbient
 };
 
-namespace {
+DxilShader& Host(const Shader* s) { return static_cast<DxilShader&>(*s->host[size_t(ShaderTarget::Dxil)]); }
 
 using Microsoft::WRL::ComPtr;
 
@@ -2020,9 +2019,8 @@ class D3D12Backend final : public Backend, public Context {
 public:
     ~D3D12Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override;
+    void Adopt(Shader& s, const std::string& hlsl) override;
     bool MakeListed(const PipelineKey& recorded, D3D12_SHADER_BYTECODE vs, D3D12_SHADER_BYTECODE ps);
-    const ShaderInfo& Info(const Shader* s) const override { return s->info; }
     void Draw(const State& s, const DrawArgs& a) override;
     void Clear(const State& s, uint32_t flags, const float color[4], float z, uint32_t stencil,
                const Rect* rect) override;
@@ -2583,7 +2581,6 @@ private:
     std::unordered_map<uint64_t, std::array<float, 4>> pending_clears_;  // colour clears of targets not made yet
     Resolved cpu_texels_;                               // a resolve at title size, for the CPU
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
-    std::vector<std::unique_ptr<Shader>> shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     PipelineKey last_key_;  // the last draw's, found again without a hash
     ID3D12PipelineState* last_pso_ = nullptr;
@@ -3292,32 +3289,29 @@ void D3D12Backend::ClearSpan(const Target& cleared, uint32_t flags, const float 
 
 // Shaders and pipelines
 
-Shader* D3D12Backend::CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) {
-    auto s = std::make_unique<Shader>();
-    s->stage = stage;
-    s->code.assign(code, code + dwords);
-    s->hash = Hash64(code, dwords * 4);
-    std::string hlsl = TranslateShader(stage, code, dwords, ShaderOptions{}, s->info);
-    if (stage == ShaderStage::Pixel) {
-        s->first_fetch = fcip::FindFirstFetch(code, dwords);
-        s->material = fcip::ReadsConstant(hlsl, fcip::kMaterialColour);
+// a shader drawn again after a renderer swap keeps the variants built before it
+void D3D12Backend::Adopt(Shader& s, const std::string& hlsl) {
+    auto& host = s.host[size_t(ShaderTarget::Dxil)];
+    if (host) return;
+    auto h = std::make_unique<DxilShader>();
+    if (s.stage == ShaderStage::Pixel) {
+        h->first_fetch = fcip::FindFirstFetch(s.code.data(), s.code.size());
+        h->material = fcip::ReadsConstant(hlsl, fcip::kMaterialColour);
     }
-    s->ambient = fcip::ReadsConstant(hlsl, stage == ShaderStage::Pixel ? fcip::kPsAmbient : fcip::kVsAmbient);
-    if (s->info.unknown) LOGR("shader: %u instructions not understood", s->info.unknown);
-    if (s->info.memexport) LOGR("shader: memory export left out");
-    shaders_.push_back(std::move(s));
-    return shaders_.back().get();
+    h->ambient = fcip::ReadsConstant(hlsl, s.stage == ShaderStage::Pixel ? fcip::kPsAmbient : fcip::kVsAmbient);
+    host = std::move(h);
 }
 
 Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) { return Compiled(VariantFor(s, opt)); }
 
 // translated only: its info is known, its DXIL is made once a draw uses it
 Variant* D3D12Backend::VariantFor(Shader* s, const ShaderOptions& opt) {
-    if (!s->last || std::memcmp(&s->last_opt, &opt, sizeof(opt)) != 0) {
-        s->last = FindVariant(s, opt);
-        s->last_opt = opt;
+    DxilShader& h = Host(s);
+    if (!h.last || std::memcmp(&h.last_opt, &opt, sizeof(opt)) != 0) {
+        h.last = FindVariant(s, opt);
+        h.last_opt = opt;
     }
-    return s->last;
+    return h.last;
 }
 
 // on a build thread when async
@@ -3329,7 +3323,7 @@ void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
 
 Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     uint64_t key = VariantKey(s->hash, opt);
-    auto& v = s->variants[key];
+    auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
     v->shader = s->hash;
@@ -4956,7 +4950,7 @@ void D3D12Backend::CapIllumination(const State& s, const PipelineKey& k, const B
                      caster.info[0]);
         return;
     }
-    int first = s.ps ? s.ps->first_fetch.reg : -1;
+    int first = s.ps ? Host(s.ps).first_fetch.reg : -1;
     std::fprintf(cap_, "     illumination: albedo %s, scene none (capture %u, z write %u, blend %08x, coverage %u, "
                  "first fetch %d)\n", albedo, gi_.capture ? 1u : 0u, Bits(k.depth_control, 2, 1), k.blend[0],
                  Bits(k.color_control, 4, 1), first);
@@ -6374,7 +6368,7 @@ uint32_t D3D12Backend::CasterVertices(const State& s, const DrawArgs& a, const P
     bool view = SceneCaster(k, b);
     bool shadow = !fog_map_ && fcip::Get().shadow_filter >= fcip::kFilterRay && ShadowWidth(b.ds->width);
     if (!view && !shadow) return 0;
-    fcip::FirstFetch f = s.ps ? s.ps->first_fetch : fcip::FirstFetch{};
+    fcip::FirstFetch f = s.ps ? Host(s.ps).first_fetch : fcip::FirstFetch{};
     bool coverage = view && !alpha_test && Bits(k.color_control, 4, 1);
     if (coverage && f.reg < 0) return 0;
     uint32_t vertices = TriangleVertices(a, topo, count, k.strip_cut != 0);
@@ -6418,7 +6412,7 @@ uint32_t D3D12Backend::CasterVertices(const State& s, const DrawArgs& a, const P
 
 // the pixel shader's first texture, which its first fetch reads, is a colour map
 bool D3D12Backend::FirstTextureAlbedo(const State& s) const {
-    if (!s.ps || s.ps->info.textures.empty() || !s.ps->first_fetch.colour) return false;
+    if (!s.ps || s.ps->info.textures.empty() || !Host(s.ps).first_fetch.colour) return false;
     const auto& t = s.ps->info.textures[0];
     if (t.dimension != uint8_t(xenos::Dimension::D2)) return false;
     uint32_t fetch[6];
@@ -6438,14 +6432,14 @@ uint32_t PackColour(const uint8_t* reg) {
 
 // the draw's material colour as 0xRRGGBB, white when its shader takes none
 uint32_t D3D12Backend::MaterialColour(const State& s) const {
-    if (!s.ps || !s.ps->material) return 0xFFFFFF;
+    if (!s.ps || !Host(s.ps).material) return 0xFFFFFF;
     return PackColour(s.consts + kConstBytes + fcip::kMaterialColour * 16);
 }
 
 // the ambient the game lights the draw by as 0xRRGGBB with bit 24 set, 0 when its shaders take none
 uint32_t D3D12Backend::AmbientColour(const State& s) const {
-    if (s.vs && s.vs->ambient) return PackColour(s.consts + fcip::kVsAmbient * 16) | 1u << 24;
-    if (s.ps && s.ps->ambient) return PackColour(s.consts + kConstBytes + fcip::kPsAmbient * 16) | 1u << 24;
+    if (s.vs && Host(s.vs).ambient) return PackColour(s.consts + fcip::kVsAmbient * 16) | 1u << 24;
+    if (s.ps && Host(s.ps).ambient) return PackColour(s.consts + kConstBytes + fcip::kPsAmbient * 16) | 1u << 24;
     return 0;
 }
 
