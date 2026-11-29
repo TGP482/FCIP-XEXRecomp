@@ -36,6 +36,7 @@
 #include "core/input.h"
 #include "d3d/fsr.h"
 #include "d3d/occlusion.h"
+#include "gpu/backend.h"
 #include "xam/voice.h"
 
 namespace fcip {
@@ -60,6 +61,8 @@ const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "T
 const char* const kAmbientOcclusionNames[] = {"OFF", "SSAO", "GTAO", "RTAO"};
 const char* const kShadowFilterNames[] = {"SHARP (DEFAULT)", "SOFT", "PCSS", "RAY TRACED", "RAY TRACED ULTRA"};
 const char* const kOceanReflectionNames[] = {"XBOX 360 (DEFAULT)", "ORIGINAL XBOX"};
+constexpr app::Renderer kRenderers[] = {app::Renderer::D3D12, app::Renderer::D3D11};
+const char* const kRendererNames[] = {"DIRECT3D 12", "DIRECT3D 11"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround};
 const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "2.0 STEREO", "5.1 SURROUND"};
@@ -145,7 +148,7 @@ enum RowId {
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
     kPadHoldAim, kGyroRecenter, kJoinIp, kPlayer1, kPlayer2, kPlayer3, kPlayer4, kMicrophone, kPushToTalk,
-    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration
+    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer
 };
 
 constexpr Row kSettingsRows[] = {
@@ -163,7 +166,9 @@ constexpr Row kSettingsRows[] = {
      "Caps the frame rate to your monitor's refresh rate or a custom value, or removes the cap"},
     {Kind::Value, kFpsCounter, "FPS COUNTER", "Displays the frame rate on screen"},
     {Kind::Value, kColourBlind, "COLOUR BLIND MODE", "Adjusts the colours for protanopia, deuteranopia or tritanopia"},
-    {Kind::Heading, -1, "GRAPHICS", "Ambient occlusion, antialiasing, texture filtering, shadows, draw distance, global illumination, fog, clouds, caustics, ocean and frame generation"},
+    {Kind::Heading, -1, "GRAPHICS", "Renderer, ambient occlusion, antialiasing, texture filtering, shadows, draw distance, global illumination, fog, clouds, caustics, ocean and frame generation"},
+    {Kind::Value, kRenderer, "RENDERER",
+     "The graphics API the game draws with, switched as it runs, the best one for your PC is picked by default"},
     {Kind::Value, kAmbientOcclusion, "AMBIENT OCCLUSION",
      "Shades the world's creases and corners, SSAO, the more accurate GTAO or ray traced RTAO, characters and fog left alone"},
     {Kind::Value, kAntiAliasing, "ANTI ALIASING",
@@ -635,6 +640,19 @@ void StepLanguage(app::Settings& s, int step, char (&text)[64]) {
     std::snprintf(text, sizeof(text), restart ? "%s (RESTART)" : "%s", name);
 }
 
+// one the PC can't start reads (NOT SUPPORTED); the next frame draws with the one picked
+void StepRenderer(app::Settings& s, int step, char (&text)[64]) {
+    int count = int(std::size(kRenderers));
+    int i = int(std::find(std::begin(kRenderers), std::end(kRenderers), s.renderer) - std::begin(kRenderers));
+    i = std::min(i, count - 1);
+    if (step) {
+        i = StepIndex(i, step, count);
+        s.renderer = kRenderers[i];
+    }
+    const char* note = gpu::Supported(kRenderers[i]) ? "" : " (NOT SUPPORTED)";
+    std::snprintf(text, sizeof(text), "%s%s", kRendererNames[i], note);
+}
+
 void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
     switch (id) {
         case kPlayer1:
@@ -687,6 +705,9 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             else std::snprintf(text, sizeof(text), "UNLIMITED");
             break;
         }
+        case kRenderer:
+            StepRenderer(s, step, text);
+            break;
         case kAntiAliasing:
             StepAntiAliasing(s, step, text);
             break;
@@ -819,6 +840,7 @@ void RestoreDefaults(int page) {
     const app::Settings def;
     app::Settings& s = app::Get();
     DefaultDisplay(s);
+    s.renderer = def.renderer;
     s.render_percent = def.render_percent;
     s.vsync = def.vsync;
     s.fps_cap = def.fps_cap;

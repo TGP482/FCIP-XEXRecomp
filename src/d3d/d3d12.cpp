@@ -1407,7 +1407,13 @@ private:
 
 };
 
+D3D12Backend* g_d3d12 = nullptr;
+
+// ray tracing and the listed pipelines go with the renderer
 D3D12Backend::~D3D12Backend() {
+    g_ray_tracing = false;
+    g_helper_lanes = false;
+    if (g_d3d12 == this) g_d3d12 = nullptr;
     if (!dev_) return;
     if (started_) {
         Submit(true);
@@ -1420,8 +1426,6 @@ D3D12Backend::~D3D12Backend() {
     fsr::Shutdown();
     if (event_) CloseHandle(event_);
 }
-
-D3D12Backend* g_d3d12 = nullptr;
 
 bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     guest_w_ = width;
@@ -2265,6 +2269,8 @@ struct ListedCounts {
 ListedCounts g_listed;
 
 void BuildListed(const ListedPipeline& e, const std::vector<uint32_t>& vs_code, const std::vector<uint32_t>* ps_code) {
+    // the list is Direct3D 12's pipelines
+    if (!g_d3d12) return;
     std::vector<uint8_t> vs = ListedDxil(ShaderStage::Vertex, e.vs_shader, vs_code, e.vs_opt);
     std::vector<uint8_t> ps;
     if (ps_code) ps = ListedDxil(ShaderStage::Pixel, e.ps_shader, *ps_code, e.ps_opt);
@@ -6730,6 +6736,26 @@ uint64_t QueueCopy(const uint32_t dst[6]) {
 void WaitCopy(uint64_t n) {
     std::unique_lock lock(g_cpu.lock);
     g_cpu.ran.wait(lock, [&] { return g_cpu.run >= n; });
+}
+
+void ResolveRan(uint32_t base) {
+    {
+        std::lock_guard lock(g_cpu.lock);
+        g_cpu.done[base]++;
+    }
+    g_cpu.ran.notify_all();
+}
+
+void CopyRan(uint32_t dst_base) {
+    {
+        std::lock_guard lock(g_cpu.lock);
+        if (dst_base) {
+            g_cpu.done.erase(dst_base);
+            g_cpu.read.erase(dst_base);
+        }
+        g_cpu.run++;
+    }
+    g_cpu.ran.notify_all();
 }
 
 }  // namespace gpu

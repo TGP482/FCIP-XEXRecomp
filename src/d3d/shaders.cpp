@@ -344,6 +344,17 @@ float3 CubeDir(float3 c) {
 }
 )";
 
+// FXC lacks HLSL 2021's select and or; its ?: and || run per component. Swizzles take b6, past motion's b4 and b5
+const char* kDxbcPrelude = R"(#define select(c, a, b) ((c) ? (a) : (b))
+#define or(a, b) ((a) || (b))
+cbuffer Swizzles : register(b6) { uint4 g_swizzles[8]; };
+float4 Swizzled(float4 v, uint t) {
+    uint m = g_swizzles[t >> 2][t & 3];
+    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
+    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
+}
+)";
+
 const char* kVertexPrelude = R"(cbuffer Fetch : register(b3) { uint4 g_vfetch[32]; };
 ByteAddressBuffer g_vertices : register(t0, space1);
 
@@ -629,13 +640,17 @@ float RayShare(RaytracingAccelerationStructure scene, float3 p, float tmin, floa
 
 class Translator {
 public:
-    Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info)
-        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info) {}
+    Translator(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt, ShaderInfo& info,
+               ShaderTarget target)
+        : stage_(stage), code_(code), dwords_(dwords), opt_(opt), info_(info), target_(target) {}
 
     std::string Translate();
 
 private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
+    bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
+    // the sampler register texture t's fetches take
+    uint32_t SamplerSlot(uint32_t t) const { return Dxbc() ? info_.sampler_slots[t] : t; }
     void Line(const std::string& s) { body_ += std::string(indent_ * 4, ' ') + s + "\n"; }
     void Open(const std::string& s) {
         Line(s + (s.empty() ? "{" : " {"));
@@ -665,6 +680,7 @@ private:
     std::string ScalarExpr(const Alu& a);
     std::string Reg(uint32_t index, bool rel) const;
     uint32_t Binding(const Fetch& f);
+    uint8_t DxbcSampler(const TextureBinding& b) const;
     std::string Head() const;
     std::string Entry() const;
     std::string MotionEntry() const;
@@ -696,6 +712,7 @@ private:
     size_t dwords_;
     const ShaderOptions& opt_;
     ShaderInfo& info_;
+    ShaderTarget target_;
     std::string body_;
     int indent_ = 0;
     bool sun_maps_ = false;  // t_sun declared
@@ -957,7 +974,18 @@ uint32_t Translator::Binding(const Fetch& f) {
             return i;
     }
     list.push_back(b);
+    if (Dxbc()) info_.sampler_slots.push_back(DxbcSampler(b));
     return uint32_t(list.size() - 1);
+}
+
+// a slot per texture while they last, then the slot of the first texture of the same fetch constant
+uint8_t Translator::DxbcSampler(const TextureBinding& b) const {
+    uint32_t i = uint32_t(info_.sampler_slots.size());
+    if (i < kDxbcSamplers) return uint8_t(i);
+    for (uint32_t k = 0; k < kDxbcSamplers; k++) {
+        if (info_.textures[k].fetch == b.fetch) return uint8_t(k);
+    }
+    return uint8_t(kDxbcSamplers - 1);
 }
 
 void Translator::EmitTextureFetch(const Fetch& f) {
@@ -976,6 +1004,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "ft");
     } else if (op == kTextureFetch || op == kGetWeights || op == kGetCompTexLod || op == kGetGradients) {
         uint32_t t = Binding(f);
+        uint32_t smp = SamplerSlot(t);
         uint32_t dim = f.Dimension();
         bool cube = dim == kDimCube;
         bool volume = dim == kDim3D;
@@ -999,21 +1028,22 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             fetch = cube ? "float4(frac((tc.xy - 1) * size - 0.5), 0, 0)"
                          : (volume ? "float4(frac(uv * size - 0.5), 0)" : "float4(frac(uv * size - 0.5), 0, 0)");
         } else if (op == kGetCompTexLod) {
-            fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(s%u, %s), 0, 0, 0)", t, t, at.c_str())
+            fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(s%u, %s), 0, 0, 0)", t, smp, at.c_str())
                             : "(float4)0";
         } else if (op == kGetGradients) {
             fetch = Pixel() ? "float4(ddx(tc.xy), ddy(tc.xy))" : "(float4)0";
         } else if (f.RegisterGradients()) {
             const char* g = cube || volume ? "xyz" : "xy";
-            fetch = F("t%u.SampleGrad(s%u, %s, grad_h.%s, grad_v.%s)", t, t, at.c_str(), g, g);
+            fetch = F("t%u.SampleGrad(s%u, %s, grad_h.%s, grad_v.%s)", t, smp, at.c_str(), g, g);
         } else if (f.RegisterLod() || !Pixel()) {
-            fetch = F("t%u.SampleLevel(s%u, %s, %s%g)", t, t, at.c_str(), f.RegisterLod() ? "lod + " : "", f.LodBias());
+            const char* lod = f.RegisterLod() ? "lod + " : "";
+            fetch = F("t%u.SampleLevel(s%u, %s, %s%g)", t, smp, at.c_str(), lod, f.LodBias());
         } else if (f.LodBias() != 0) {
-            fetch = F("t%u.SampleBias(s%u, %s, %g)", t, t, at.c_str(), f.LodBias());
+            fetch = F("t%u.SampleBias(s%u, %s, %g)", t, smp, at.c_str(), f.LodBias());
         } else {
-            fetch = F("t%u.Sample(s%u, %s)", t, t, at.c_str());
+            fetch = F("t%u.Sample(s%u, %s)", t, smp, at.c_str());
         }
-        if (op == kTextureFetch && dim == kDim2D && Blur()) fetch = F("BlurTap(t%u, s%u, uv, size)", t, t);
+        if (op == kTextureFetch && dim == kDim2D && Blur()) fetch = F("BlurTap(t%u, s%u, uv, size)", t, smp);
         bool sun_op = op == kTextureFetch || op == kGetWeights;
         uint8_t sun = Pixel() && dim == kDim2D && !f.Unnormalized() ? opt_.tex_flags[t & 31] : 0;
         bool soft = sun_op && (sun & (fcip::kSunSoft | fcip::kShadowSoft)) && (op == kGetWeights || oy);
@@ -1039,6 +1069,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
                 Line("uv = (floor(tc.xy * size + tap) + 0.5) / size;");
             }
             Line("float4 ft = " + fetch + ";");
+            if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
             if (shadow == fcip::kShadowCascades) EmitSunMaps(slot, t, op == kGetWeights);
             if (op == kTextureFetch && int(t) == CausticsScreen()) Line("ft.rgb = Caustics(ft.rgb);");
             if (op == kTextureFetch && (sun & fcip::kAlbedoFetch) && f.ReadsBlue() && Albedo()) {
@@ -1074,7 +1105,7 @@ void Translator::EmitSunMaps(uint32_t slot, uint32_t t, bool weights) {
     // one map per pixel: the game's PCF weighs its taps, so taps and weights blended from two texel grids make seams
     Open("if (nw >= 0.5)");
     if (weights) Line("ft = float4(frac(un * ns - 0.5), 0, 0);");
-    else Line(F("ft = t_sun[sk].SampleLevel(s%u, (floor(un * ns + tap) + 0.5) / ns, 0);", t));
+    else Line(F("ft = t_sun[sk].SampleLevel(s%u, (floor(un * ns + tap) + 0.5) / ns, 0);", SamplerSlot(t)));
     Close();
     Close();
     Close();
@@ -1111,10 +1142,11 @@ constexpr double kRayPixels = 1.5;
 constexpr double kRayBias = 1e-6;
 
 // the sun's filter call on a map at point p, whose uv spans s stock radii
-std::string SunFilter(const std::string& map, uint32_t t, const char* p, const char* slope, const char* s, bool pcss) {
-    if (!pcss) return F("SunSoft(%s, s%u, %s, tc.z, %s, %.9g / %s, 0)", map.c_str(), t, p, slope, kSoftRadius, s);
-    return F("SunPcss(%s, s%u, %s, tc.z, %s, spread * scale / %s, float2(%.9g, %.9g) / %s)", map.c_str(), t, p, slope,
-             s, kPcssMin, kPcssMax, s);
+std::string SunFilter(const std::string& map, uint32_t smp, const char* p, const char* slope, const char* s,
+                      bool pcss) {
+    if (!pcss) return F("SunSoft(%s, s%u, %s, tc.z, %s, %.9g / %s, 0)", map.c_str(), smp, p, slope, kSoftRadius, s);
+    return F("SunPcss(%s, s%u, %s, tc.z, %s, spread * scale / %s, float2(%.9g, %.9g) / %s)", map.c_str(), smp, p,
+             slope, s, kPcssMin, kPcssMax, s);
 }
 
 // soft shadows through the receiver's own filter, four taps half a texel either way blended by the weights fetch:
@@ -1134,11 +1166,12 @@ void Translator::EmitSunSoft(uint32_t t, bool weights, int32_t oy, uint8_t flags
         Line("float scale = max(g_ext.x, 1);");
         // far map uv per unit of depth past a blocker
         if (pcss) Line(F("float spread = g_ext.w * %.9g;", kPcssSpread));
-        Line("float below = " + SunFilter(F("t%u", t), t, "uv", "slope", "scale", pcss) + ";");
+        Line("float below = " + SunFilter(F("t%u", t), SamplerSlot(t), "uv", "slope", "scale", pcss) + ";");
         OpenSunMap(F("3 / ns + %.9g / exp2(sk)", 2 * (pcss ? kPcssMax : kSoftRadius)));
         Line("float nscale = exp2(sk);");
         Line("float2 nslope = slope * nscale / scale;");
-        Line("if (nw > 0) below = lerp(below, " + SunFilter("t_sun[sk]", t, "un", "nslope", "nscale", pcss) + ", nw);");
+        std::string sharper = SunFilter("t_sun[sk]", SamplerSlot(t), "un", "nslope", "nscale", pcss);
+        Line("if (nw > 0) below = lerp(below, " + sharper + ", nw);");
         Close();
         Close();
     } else if (flags & fcip::kSunPcss) {
@@ -1147,10 +1180,11 @@ void Translator::EmitSunSoft(uint32_t t, bool weights, int32_t oy, uint8_t flags
         double radius = kSoftRadius * scale;
         double lo = kPcssMin * scale;
         double hi = kPcssMax * scale;
-        Line(F("float below = LightPcss(t%u, s%u, uv, tc.z, slope, %.9g, float2(%.9g, %.9g));", t, t, radius, lo, hi));
+        Line(F("float below = LightPcss(t%u, s%u, uv, tc.z, slope, %.9g, float2(%.9g, %.9g));", t, SamplerSlot(t),
+               radius, lo, hi));
     } else {
         double radius = flags & fcip::kShadowHalf ? kSoftRadiusHalf : kSoftRadius;
-        Line(F("float below = SunSoft(t%u, s%u, uv, tc.z, slope, %.9g, 0);", t, t, radius));
+        Line(F("float below = SunSoft(t%u, s%u, uv, tc.z, slope, %.9g, 0);", t, SamplerSlot(t), radius));
     }
     Line("float4 ft = float4(0, 1 - below, 0, 0);");
 }
@@ -1306,8 +1340,12 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 
 // helpers the ALU expressions call, which set the pending predicate, address register and kill
 std::string Translator::Head() const {
-    std::string s = kPrelude + Hooks().Constants() + kPreludeEnd;
-    s += Pixel() ? kPixelPrelude : kVertexPrelude;
+    std::string s = Dxbc() ? kDxbcPrelude : "";
+    s += kPrelude + Hooks().Constants() + kPreludeEnd;
+    std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
+    // DXBC has no register spaces: the vertex bytes take a texture slot
+    if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
+    s += stage;
     s += R"(static bool pn;
 static bool pn_set;
 static int a0n;
@@ -1343,8 +1381,8 @@ void CommitAlu() {
     if (opt_.motion && !Pixel()) s += kMotionPrelude;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
-        s += F("%s<float4> t%u : register(t%u);\nSamplerState s%u : register(s%u);\n",
-               kTypes[info_.textures[i].dimension & 3], i, i, i, i);
+        s += F("%s<float4> t%u : register(t%u);\n", kTypes[info_.textures[i].dimension & 3], i, i);
+        if (SamplerSlot(i) == i) s += F("SamplerState s%u : register(s%u);\n", i, i);
     }
     if (sun_maps_) s += F("Texture2D<float4> t_sun[%u] : register(t%u);\n", fcip::kSunMaps, fcip::kSunFirstSlot);
     if (sun_soft_ || ray_slots_) s += kPixelTurnPrelude;
@@ -1560,9 +1598,9 @@ std::string Translator::Translate() {
 }  // namespace
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info, ShaderTarget) {
+                            ShaderInfo& info, ShaderTarget target) {
     info = {};
-    return Translator(stage, code, dwords, opt, info).Translate();
+    return Translator(stage, code, dwords, opt, info, target).Translate();
 }
 
 }  // namespace gpu
