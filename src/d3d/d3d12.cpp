@@ -589,18 +589,21 @@ struct CasterDraw {
     int32_t cull = 0;       // the winding its raster culls, as kDivideHlsl's cull
 };
 
-// a caster's clip position, then the interpolator its alpha test reads or nothing
+// a caster's clip position, then the interpolator its alpha test reads or nothing; a lone position leaves the
+// stride's padding unnamed, as vkd3d-proton reads every entry's semantic and a null gap entry crashes it
 D3D12_STREAM_OUTPUT_DESC CasterOutput(uint32_t stream) {
     static const auto kDecls = [] {
         std::array<std::array<D3D12_SO_DECLARATION_ENTRY, 2>, 17> d{};
         for (uint32_t i = 0; i < d.size(); i++) {
             d[i][0] = {0, "SV_Position", 0, 0, 4, 0};
-            d[i][1] = {0, i ? "TEXCOORD" : nullptr, i ? i - 1 : 0, 0, 4, 0};
+            if (i) d[i][1] = {0, "TEXCOORD", i - 1, 0, 4, 0};
         }
         return d;
     }();
     static const UINT kStrides[] = {kCasterStride};
-    return {kDecls[stream - kStreamCaster].data(), 2, kStrides, 1, 0};
+    uint32_t i = stream - kStreamCaster;
+    UINT entries = i ? 2 : 1;
+    return {kDecls[i].data(), entries, kStrides, 1, 0};
 }
 
 uint64_t ResolvedKey(uint32_t base, uint64_t key) { return uint64_t(base) | key << 32; }
