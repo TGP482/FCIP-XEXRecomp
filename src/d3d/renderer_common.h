@@ -191,6 +191,20 @@ private:
     uint64_t changed_ = 0;    // the present it changed at
 };
 
+// a water draw into the caustics' target: the wide colour resolve it shows behind it takes the light, its index plus
+// one on kCausticsOut; false when it shows none, as lakes and rivers, whose light goes under them first. find(i) is
+// the colour resolve texture i reads, null for none
+template <class Find>
+bool PickCausticsScreen(const ShaderInfo& info, Find find, ShaderOptions& opt) {
+    for (uint32_t i = 0; i < info.textures.size(); i++) {
+        const auto* r = find(i);
+        if (!r || r->width <= r->height) continue;
+        opt.tex_flags[fcip::kCausticsOut] = uint8_t(i + 1);
+        return true;
+    }
+    return false;
+}
+
 // the sun maps a draw's pixel shader reads
 struct SunPick {
     fcip::SunMaps maps;     // count: the sharper maps it reads

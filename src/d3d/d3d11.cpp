@@ -76,8 +76,25 @@ constexpr DXGI_FORMAT kSmaaEdgeFormat = DXGI_FORMAT_R8G8_UNORM;
 constexpr DXGI_FORMAT kSmaaWeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT;
 constexpr DXGI_FORMAT kAoFormat = DXGI_FORMAT_R16G16_FLOAT;  // occlusion, view distance
+constexpr DXGI_FORMAT kFogFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // in scatter, transmittance in a
+constexpr DXGI_FORMAT kCausticsFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
 constexpr DXGI_FORMAT kUpscaledFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // TAA's history
 constexpr uint64_t kSceneTarget = 1ull << 62;  // targets_ key bit of a target in the camera's pass, before TAA
+
+// kViewHlsl's passes over hlsl, as FullPass takes them: [1] reads a multisampled depth
+std::array<std::string, 2> ViewPasses(const std::string& hlsl) {
+    std::string passes = kViewHlsl + hlsl;
+    return {passes, "#define MS 1\n" + passes};
+}
+
+// rect in a target of half its size
+RECT HalfRect(const RECT& r) { return {r.left >> 1, r.top >> 1, (r.right + 1) >> 1, (r.bottom + 1) >> 1}; }
+
+// dst = dst * (1 + src): light the scene's own colour takes, as what it falls on reflects it
+D3D11_RENDER_TARGET_BLEND_DESC CausticsBlend(UINT8 mask) {
+    return {TRUE, D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BLEND_ONE,
+            D3D11_BLEND_OP_ADD, mask};
+}
 
 // constant buffer slots as the translated shaders read them: b0 the stage's floats, b1 flow, b2 draw, b3 vertex
 // fetch, b4 a motion draw's floats last frame, b5 its MotionConstants, b6 texture swizzles
@@ -251,6 +268,7 @@ struct StateKey {
     uint32_t su_mode = 0;
     float poly_scale = 0;
     bool motion = false;  // the motion target bound past the title's four
+    bool caustics = false;  // the caustics' light multiplied into colour 0 alone
 };
 
 // a ring of dynamic memory written ahead of the GPU: no overwrite while it fits, a discard and a new epoch when not
@@ -582,7 +600,17 @@ private:
     Resolved* SunMap(uint32_t base);
     bool SunCascade(const State& s, const ShaderInfo& info, ShaderOptions& opt);
     void Occlusion(const State& s, const OcclusionArgs& a);
+    ID3D11BlendState* PassBlend(ComPtr<ID3D11BlendState>& state, const D3D11_RENDER_TARGET_BLEND_DESC& rt);
     ID3D11BlendState* OcclusionBlend();
+
+    // volumetric fog, clouds and caustics
+    void VolumetricFog(const State& s, const OcclusionArgs& a);
+    bool FogFlags(const State& s, ShaderOptions& opt);
+    ID3D11ShaderResourceView* ShadeView();
+    void VolumetricClouds(const State& s, const OcclusionArgs& a);
+    void Caustics(const State& s, const OcclusionArgs& a);
+    bool CausticsFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt);
+    ID3D11PixelShader* CausticsShader(const State& s, const ShaderOptions& ps_opt);
 
     // F3 capture under XEX_CAPTURE_DIR, else captures beside the exe: the next frame's draws listed, each target
     // saved as the frame leaves it
@@ -731,6 +759,25 @@ private:
     SunPick sun_pick_;
     PassTarget ao_[2];  // raw, then blurred across
     ComPtr<ID3D11BlendState> ao_blend_;
+    // volumetric fog: its medium at full size, the march and its blur at half; past its pass until kClearFogEnd the
+    // medium is read by draws into its target at fcip::kFogSlot
+    PassTarget fog_[3];
+    bool fog_near_ = false;
+    uint64_t fog_rt_key_ = 0;
+    bool fog_view_ = false;  // the draw's pixel shader reads the medium
+    bool fog_map_ = false;   // between kClearFogMap and kClearFogMapEnd
+    ComPtr<ID3D11Texture2D> shade_;  // the terrain shade as last published
+    ComPtr<ID3D11ShaderResourceView> shade_srv_;
+    uint32_t shade_generation_ = 0;
+    PassTarget clouds_;  // the clouds' march at half size
+    // the caustics' light, past its pass read by the water's draws into its target at fcip::kCausticsSlot
+    PassTarget caustics_;
+    bool caustics_lit_ = false;    // drawn since the last kClearCaustics
+    bool caustics_water_ = false;  // between kClearCausticsWater and kClearCausticsDry
+    uint64_t caustics_rt_key_ = 0;
+    bool caustics_view_ = false;   // the draw's pixel shader reads the light
+    bool caustics_under_ = false;  // the draw is water showing no screen, lit under first
+    ComPtr<ID3D11BlendState> caustics_blend_;
 
     // each stage's last variant, found again without a hash, vertex then pixel
     struct LastVariant {
@@ -1262,7 +1309,8 @@ ID3D11PixelShader* D3D11Backend::PixelShader(const Variant& v) {
 }
 
 ID3D11BlendState* D3D11Backend::BlendState(const StateKey& k) {
-    uint64_t seed = uint64_t(k.color_mask) << 32 | k.color_control | uint64_t(k.motion) << 8;
+    uint64_t seed = uint64_t(k.color_mask) << 32 | k.color_control | uint64_t(k.motion) << 8 |
+                    uint64_t(k.caustics) << 9;
     uint64_t key = Hash64(k.blend, sizeof(k.blend), seed);
     auto& state = blend_states_[key];
     if (state) return state.Get();
@@ -1296,6 +1344,10 @@ ID3D11BlendState* D3D11Backend::BlendState(const StateKey& k) {
             m.SrcBlend = D3D11_BLEND_SRC_ALPHA;
             m.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
         }
+    }
+    if (k.caustics) {
+        for (D3D11_RENDER_TARGET_BLEND_DESC& rt : d.RenderTarget) rt.RenderTargetWriteMask = 0;
+        d.RenderTarget[0] = CausticsBlend(D3D11_COLOR_WRITE_ENABLE_ALL);
     }
     dev_->CreateBlendState(&d, &state);
     return state.Get();
@@ -1698,6 +1750,8 @@ void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderSt
     for (uint32_t i = 0; i < fcip::kSunMaps && side == 1; i++) {
         if (sun_[i]) views[fcip::kSunFirstSlot + i] = sun_[i]->srv.Get();
     }
+    if (side == 1 && fog_view_) views[fcip::kFogSlot] = fog_[0].srv.Get();
+    if (side == 1 && caustics_view_) views[fcip::kCausticsSlot] = caustics_.srv.Get();
     Binds& last = binds_;
     if (!last.valid || std::memcmp(last.views[side], views, sizeof(views)) != 0) {
         std::memcpy(last.views[side], views, sizeof(views));
@@ -1732,6 +1786,8 @@ void D3D11Backend::FillKeyStates(const State& s, StateKey& k) const {
     uint32_t sr = s.Reg(kRbStencilRefMask);
     if (Bits(k.depth_control, 0, 1)) k.stencil = Bits(sr, 8, 8) | Bits(sr, 16, 8) << 8;
     k.su_mode = s.Reg(kPaSuScModeCntl) & 0x9FFF;
+    // the fog's map: a caster blocks the sun whichever way it faces
+    if (fog_map_) k.su_mode &= ~3u;
     if (Bits(k.su_mode, 11, 2)) k.poly_scale = s.RegF(kPaSuPolyOffsetFrontScale);
 }
 
@@ -2006,6 +2062,10 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     bool sun = s.ps && SunCascade(s, s.ps->info, ps_opt);
     bool ocean = s.ps && !sun && s.ps->info.textures.size() <= fcip::kOceanOut && fcip::OceanLookDrawn(ocean_) &&
                  PickOceanReflection(s.ps->info, resolve, ps_opt);
+    fog_view_ = FogFlags(s, ps_opt);
+    // the caustics take their own view and texture flag, so shadowed water takes them too
+    caustics_under_ = false;
+    caustics_view_ = s.ps && CausticsFlags(s, s.ps->info, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
     Variant* vs = EnsureVariant(s.vs, vs_opt);
@@ -2097,6 +2157,21 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         if (bound.rt) KeepShadowTarget(*bound.rt);
     }
     Unmap();
+    // water showing no screen: its triangles first multiply the caustics' light into what lies under them, depth
+    // tested as the water without writing depth, colour 0 alone written
+    if (ID3D11PixelShader* under = caustics_under_ && bound.rt ? CausticsShader(s, ps_opt) : nullptr) {
+        StateKey u = k;
+        u.depth_control &= ~4u;     // z write
+        u.color_control &= ~0x10u;  // alpha to coverage
+        u.caustics = true;
+        ctx_->OMSetBlendState(BlendState(u), factor, 0xFFFFFFFF);
+        ctx_->OMSetDepthStencilState(DepthState(u), stencil_ref);
+        ctx_->PSSetShader(under, nullptr, 0);
+        ctx_->DrawIndexed(count, 0, a.base_vertex);
+        ctx_->OMSetBlendState(blend, factor, 0xFFFFFFFF);
+        ctx_->OMSetDepthStencilState(depth, stencil_ref);
+        ctx_->PSSetShader(pso, nullptr, 0);
+    }
     ctx_->DrawIndexed(count, 0, a.base_vertex);
     binds_.valid = true;
     if (cap_) {
@@ -2127,6 +2202,30 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
                          const Rect* rect) {
     if (flags & kClearOcclusion) {
         if (rect) Occlusion(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearFog) {
+        if (rect) VolumetricFog(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearFogEnd) {
+        fog_near_ = false;
+        return;
+    }
+    if (flags & kClearClouds) {
+        if (rect) VolumetricClouds(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & kClearCaustics) {
+        if (rect) Caustics(s, UnpackOcclusion(color, z, stencil, *rect));
+        return;
+    }
+    if (flags & (kClearCausticsWater | kClearCausticsDry)) {
+        caustics_water_ = (flags & kClearCausticsWater) != 0;
+        return;
+    }
+    if (flags & (kClearFogMap | kClearFogMapEnd)) {
+        fog_map_ = (flags & kClearFogMap) != 0;
         return;
     }
     if (flags & (kClearBlur | kClearBlurEnd)) {
@@ -2822,9 +2921,8 @@ void D3D11Backend::Occlusion(const State& s, const OcclusionArgs& a) {
     ApplySpanClear(*ds);
     float c[kAoConstants];
     OcclusionConstants(a, d, rect, w, h, c);
-    static const std::string hlsl = std::string(kViewHlsl) + kAoHlsl;
-    static const std::string hlsl_ms = "#define MS 1\n" + hlsl;
-    const char* passes = ds->samples > 1 ? hlsl_ms.c_str() : hlsl.c_str();
+    static const auto hlsl = ViewPasses(kAoHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
     const char* entry = a.method == kAoSsao ? "occlusion" : "gtao";
     ID3D11ShaderResourceView* depth = ds->srv.Get();
     // opt.zw: the blur's step
@@ -2841,12 +2939,219 @@ void D3D11Backend::Occlusion(const State& s, const OcclusionArgs& a) {
 
 // dst = dst * src.a + src; the alpha the game's blends read stays
 ID3D11BlendState* D3D11Backend::OcclusionBlend() {
-    if (ao_blend_) return ao_blend_.Get();
+    return PassBlend(ao_blend_, {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
+                                 D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL});
+}
+
+// a full pass's blend of colour 0, made once
+ID3D11BlendState* D3D11Backend::PassBlend(ComPtr<ID3D11BlendState>& state, const D3D11_RENDER_TARGET_BLEND_DESC& rt) {
+    if (state) return state.Get();
     D3D11_BLEND_DESC d{};
-    d.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
-                         D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
-    dev_->CreateBlendState(&d, &ao_blend_);
-    return ao_blend_.Get();
+    d.RenderTarget[0] = rt;
+    dev_->CreateBlendState(&d, &state);
+    return state.Get();
+}
+
+// Volumetric fog, clouds and caustics
+
+// fog marched through its own sun map, blended over the bound colour target
+void D3D11Backend::VolumetricFog(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    uint32_t hw = (w + 1) / 2;
+    uint32_t hh = (h + 1) / 2;
+    bool made = EnsurePassTarget(fog_[0], kFogFormat, w, h) && EnsurePassTarget(fog_[1], kFogFormat, hw, hh) &&
+                EnsurePassTarget(fog_[2], kFogFormat, hw, hh);
+    ID3D11BlendState* blend = OcclusionBlend();
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (!made || !blend || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    FogView view = FogViewAt(a.method);
+    fcip::SunMaps maps = fcip::SunMapsDrawn();
+    Resolved* sun = view.shadowed && maps.fog_base ? SunMap(maps.fog_base) : nullptr;
+    ID3D11ShaderResourceView* shade = view.shaded ? ShadeView() : nullptr;
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = sun ? 1.0f : 0.0f;
+    c[17] = shade ? 1.0f : 0.0f;
+    std::copy(std::begin(view.sun), std::end(view.sun), c + 32);
+    std::copy(std::begin(view.height), std::end(view.height), c + 48);
+    std::copy(std::begin(view.sun_colour), std::end(view.sun_colour), c + 52);
+    std::copy(std::begin(view.terrain), std::end(view.terrain), c + 56);
+    std::memcpy(c + kFogIndoorConstants, &view.indoors, sizeof(view.indoors));
+    static const auto hlsl = ViewPasses(kFogHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    ID3D11ShaderResourceView* depth = ds->srv.Get();
+    ID3D11ShaderResourceView* sun_view = sun ? sun->srv.Get() : nullptr;
+    RECT half = HalfRect(rect);
+    constexpr uint32_t n = kAoConstants;
+    // opt.zw: the blur's step
+    bool ok = FullPass(passes, "vs", "fog_march", fog_[1].rtv.Get(), hw, hh, {depth, nullptr, sun_view, shade}, c, n,
+                       &half);
+    c[18] = 1;
+    ok = ok && FullPass(passes, "vs", "fog_blur", fog_[2].rtv.Get(), hw, hh, {depth, fog_[1].srv.Get()}, c, n, &half);
+    c[18] = 0;
+    c[19] = 1;
+    ok = ok && FullPass(passes, "vs", "fog_blur", fog_[1].rtv.Get(), hw, hh, {depth, fog_[2].srv.Get()}, c, n, &half);
+    c[19] = 0;
+    ok = ok && FullPass(passes, "vs", "fog_medium", fog_[0].rtv.Get(), w, h, {depth, fog_[1].srv.Get()}, c, n, &rect);
+    ok = ok && FullPass(passes, "vs", "fog_apply", rt->rtv.Get(), w, h, {depth, fog_[0].srv.Get()}, c, n, &rect, blend);
+    fog_near_ = ok;
+    fog_rt_key_ = rt->key;
+}
+
+// a draw into the fog's target past its pass takes the fog in its pixel shader, its views short of fcip::kFogSlot
+bool D3D11Backend::FogFlags(const State& s, ShaderOptions& opt) {
+    if (!fog_near_ || !s.ps || !(s.ps->info.exports & 1) || s.ps->info.textures.size() > fcip::kFogSlot) return false;
+    Target* rt = ColorTarget(s, 0, TargetHeight(s));
+    if (!rt || rt->key != fog_rt_key_) return false;
+    opt.tex_flags[fcip::kFogOut] = FogMode(s.Reg(kRbBlendControl0));
+    return true;
+}
+
+// the terrain shade, uploaded when a new one was published; null before the first
+ID3D11ShaderResourceView* D3D11Backend::ShadeView() {
+    TerrainShade shade;
+    uint32_t generation = TerrainShadeSince(shade_generation_, shade);
+    if (generation == shade_generation_) return shade_srv_.Get();
+    shade_generation_ = generation;
+    if (shade.heights.size() != size_t(shade.side) * shade.side || !shade.side) return shade_srv_.Get();
+    D3D11_TEXTURE2D_DESC have{};
+    if (shade_) shade_->GetDesc(&have);
+    if (!shade_ || have.Width != shade.side) {
+        shade_.Reset();
+        shade_srv_.Reset();
+        D3D11_TEXTURE2D_DESC d{shade.side, shade.side, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &shade_)) ||
+            FAILED(dev_->CreateShaderResourceView(shade_.Get(), nullptr, &shade_srv_))) {
+            LOGE("D3D11: no %ux%u terrain shade", shade.side, shade.side);
+            shade_.Reset();
+            shade_srv_.Reset();
+            return nullptr;
+        }
+    }
+    ctx_->UpdateSubresource(shade_.Get(), 0, nullptr, shade.heights.data(), shade.side * sizeof(float), 0);
+    return shade_srv_.Get();
+}
+
+// clouds marched at half size, then blended into the bound colour target where its depth holds only sky
+void D3D11Backend::VolumetricClouds(const State& s, const OcclusionArgs& a) {
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    uint32_t hw = (w + 1) / 2;
+    uint32_t hh = (h + 1) / 2;
+    // never shrinks: the water's reflections and the camera's pass take turns each frame
+    bool made = EnsurePassTarget(clouds_, kFogFormat, std::max(hw, clouds_.w), std::max(hh, clouds_.h));
+    ID3D11BlendState* blend = OcclusionBlend();
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if (!made || !blend || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    CloudView view = CloudViewAt(a.method);
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = float(hw);
+    c[17] = float(hh);
+    std::copy(std::begin(view.to_world), std::end(view.to_world), c + 32);
+    std::copy(std::begin(view.sun), std::end(view.sun), c + 44);
+    std::copy(std::begin(view.sky), std::end(view.sky), c + 48);
+    std::copy(std::begin(view.sun_colour), std::end(view.sun_colour), c + 52);
+    std::copy(std::begin(view.weather), std::end(view.weather), c + 56);
+    static const auto hlsl = ViewPasses(kCloudHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    ID3D11ShaderResourceView* depth = ds->srv.Get();
+    RECT half = HalfRect(rect);
+    constexpr uint32_t n = kAoConstants;
+    if (!FullPass(passes, "vs", "cloud_march", clouds_.rtv.Get(), hw, hh, {depth}, c, n, &half)) return;
+    FullPass(passes, "vs", "cloud_apply", rt->rtv.Get(), w, h, {depth, clouds_.srv.Get()}, c, n, &rect, blend);
+}
+
+// the caustics' light over what the camera's pass drew so far, which the water's draws take; under the sea it goes
+// straight into the bound colour target
+void D3D11Backend::Caustics(const State& s, const OcclusionArgs& a) {
+    caustics_lit_ = false;
+    uint32_t width = TargetWidth(s);
+    uint32_t height = TargetHeight(s);
+    Target* rt = ColorTarget(s, 0, height);
+    Target* ds = DepthTarget(s, height);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples) return;
+    uint32_t w = rt->w;
+    uint32_t h = rt->h;
+    CausticsView view = CausticsViewAt(a.method);
+    if (!view.under && !EnsurePassTarget(caustics_, kCausticsFormat, w, h)) return;
+    // a UNORM target clamps a blend's source to 0, so light taken away is written whole: colour alone, the alpha kept
+    constexpr UINT8 kRgb =
+        D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    ID3D11BlendState* blend = view.under ? PassBlend(caustics_blend_, CausticsBlend(kRgb)) : nullptr;
+    DrawConstants d;
+    TitleDrawConstants(s, width, height, rt->scale, d);
+    RECT rect = HostRect(GuestScissor(s, width, height), rt->scale);
+    if ((view.under && !blend) || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    ApplySpanClear(*rt);
+    ApplySpanClear(*ds);
+    Resolved* sun = view.light.shadowed ? SunMap(fcip::SunMapsDrawn().far_base) : nullptr;
+    float c[kAoConstants];
+    OcclusionConstants(a, d, rect, w, h, c);
+    c[16] = sun ? 1.0f : 0.0f;
+    std::copy(std::begin(view.toward_sun), std::end(view.toward_sun), c + 20);
+    std::copy(std::begin(view.light.sun), std::end(view.light.sun), c + 32);
+    std::copy(std::begin(view.light.height), std::end(view.light.height), c + 48);
+    std::copy(std::begin(view.light.sun_colour), std::end(view.light.sun_colour), c + 52);
+    std::copy(std::begin(view.world_x), std::end(view.world_x), c + 56);
+    std::copy(std::begin(view.world_y), std::end(view.world_y), c + 60);
+    static const auto hlsl = ViewPasses(std::string(fcip::kCausticsFadeHlsl) + kCausticsHlsl);
+    const char* passes = hlsl[ds->samples > 1].c_str();
+    ID3D11ShaderResourceView* depth = ds->srv.Get();
+    ID3D11ShaderResourceView* sun_view = sun ? sun->srv.Get() : nullptr;
+    constexpr uint32_t n = kAoConstants;
+    if (view.under) {
+        FullPass(passes, "vs", "caustics_under", rt->rtv.Get(), w, h, {depth, nullptr, sun_view}, c, n, &rect, blend);
+        return;
+    }
+    caustics_lit_ = FullPass(passes, "vs", "caustics_light", caustics_.rtv.Get(), w, h, {depth, nullptr, sun_view}, c,
+                             n, &rect);
+    caustics_rt_key_ = rt->key;
+}
+
+// the water's draws into the caustics' target: the wide colour resolve they show behind them takes the light, or with
+// none, as lakes and rivers, the light goes under them first
+bool D3D11Backend::CausticsFlags(const State& s, const ShaderInfo& info, ShaderOptions& opt) {
+    if (!caustics_lit_ || !caustics_water_ || info.textures.size() > fcip::kCausticsSlot) return false;
+    Target* rt = ColorTarget(s, 0, TargetHeight(s));
+    if (!rt || rt->key != caustics_rt_key_) return false;
+    auto colour = [&](uint32_t i) -> Resolved* {
+        uint32_t fetch[6];
+        ReadFetch(s, info.textures[i].fetch, fetch);
+        xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+        Resolved* r = FindResolved(t, info.textures[i]);
+        return r && !DepthFormat(t.format) ? r : nullptr;
+    };
+    if (!PickCausticsScreen(info, colour, opt)) caustics_under_ = true;
+    return true;
+}
+
+// the water draw's pixel shader lighting what lies under it, null until it is made
+ID3D11PixelShader* D3D11Backend::CausticsShader(const State& s, const ShaderOptions& ps_opt) {
+    ShaderOptions opt = ps_opt;
+    opt.tex_flags[fcip::kCausticsOut] = fcip::kCausticsUnder;
+    Variant* v = EnsureVariant(s.ps, opt);
+    return v && (v->info.exports & 1) ? PixelShader(*v) : nullptr;
 }
 
 // Motion vectors and TAA

@@ -2745,16 +2745,14 @@ bool D3D12Backend::CausticsFlags(const State& s, const ShaderInfo& info, ShaderO
     if (!caustics_lit_ || !caustics_water_ || info.textures.size() > fcip::kCausticsSlot) return false;
     Target* rt = ColorTarget(s, 0, TargetHeight(s));
     if (!rt || MapKey(*rt) != caustics_rt_key_) return false;
-    for (uint32_t i = 0; i < info.textures.size(); i++) {
+    auto colour = [&](uint32_t i) -> Resolved* {
         uint32_t fetch[6];
         ReadFetch(s, info.textures[i].fetch, fetch);
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         Resolved* r = FindResolved(t, info.textures[i], ShaderStage::Pixel, i);
-        if (!r || r->width <= r->height || DepthFormat(t.format)) continue;
-        opt.tex_flags[fcip::kCausticsOut] = uint8_t(i + 1);
-        return true;
-    }
-    caustics_under_ = true;
+        return r && !DepthFormat(t.format) ? r : nullptr;
+    };
+    if (!PickCausticsScreen(info, colour, opt)) caustics_under_ = true;
     return true;
 }
 
