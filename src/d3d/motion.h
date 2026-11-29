@@ -22,6 +22,10 @@ struct MotionCamera {
     float proj[16] = {};
 };
 
+// any thread: the live renderer takes motion vectors without FSR, as Direct3D 11's TAA does
+bool DrawsMotion();
+void SetDrawsMotion(bool on);
+
 // title thread: the camera of the next kClearMotionBegin; render thread: takes it there
 void PushMotionCamera(const MotionCamera& c);
 bool TakeMotionCamera(MotionCamera& c);

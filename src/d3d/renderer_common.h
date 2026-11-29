@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "common/render_pass.h"
+#include "d3d/motion.h"
 #include "d3d/occlusion.h"
 #include "gpu/state.h"
 #include "gpu/xenos_format.h"
@@ -114,6 +115,18 @@ struct MotionConstants {
     uint32_t prev;
     uint32_t unused[3];
 };
+
+// a draw that writes depth and its colour unblended, or a depth tested one blended by its alpha (foliage, grass)
+bool WritesMotion(const State& s, const ShaderInfo& ps);
+
+// a motion draw matched to last frame's: that draw, null for none, its MotionConstants::prev, and whether an object
+// position told it apart
+struct MotionMatch {
+    const MotionHistory::Draw* last = nullptr;
+    uint32_t mode = 0;
+    bool placed = false;
+};
+MotionMatch MatchMotion(MotionHistory& history, const State& s, const DrawArgs& a, const ShaderInfo& vs);
 
 // mode 1 to 3: identity + shift * (identity - simulate)
 std::array<float, 9> ColourBlindMatrix(uint32_t mode);

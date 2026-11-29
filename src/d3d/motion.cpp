@@ -1,5 +1,6 @@
 #include "d3d/motion.h"
 
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -35,7 +36,12 @@ float Distance2(const float a[3], const float b[3]) {
     return x * x + y * y + z * z;
 }
 
+std::atomic<bool> g_draws_motion{false};
+
 }  // namespace
+
+bool DrawsMotion() { return g_draws_motion; }
+void SetDrawsMotion(bool on) { g_draws_motion = on; }
 
 // Gauss Jordan with partial pivoting
 bool InvertMatrix(const float m[16], float out[16]) {

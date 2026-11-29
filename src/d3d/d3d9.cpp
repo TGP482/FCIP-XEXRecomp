@@ -709,7 +709,8 @@ void OcclusionScene(uint32_t dev) {
 
 // the camera goes ahead of its marker, under the same lock, so the render thread takes them in order
 void MotionBegin(uint32_t dev, const gpu::MotionCamera& c) {
-    if (!fsr::Upscaling() || !R32(dev + kDevTargets) || !R32(dev + kDevDepth)) return;
+    bool taken = fsr::Upscaling() || gpu::DrawsMotion();
+    if (!taken || !R32(dev + kDevTargets) || !R32(dev + kDevDepth)) return;
     const float color[4] = {};
     std::lock_guard lock(g_lock);
     gpu::PushMotionCamera(c);

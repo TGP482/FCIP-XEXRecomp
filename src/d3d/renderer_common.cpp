@@ -10,6 +10,7 @@
 
 #include "common/render_pass.h"
 #include "gpu/backend_common.h"
+#include "gpu/compiler.h"
 
 namespace gpu {
 
@@ -191,6 +192,50 @@ std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
             m[r * 3 + c] = float(r == c) + lost;
         }
     }
+    return m;
+}
+
+bool WritesMotion(const State& s, const ShaderInfo& ps) {
+    constexpr uint32_t kOpaque = 0x00010001;
+    constexpr uint32_t kAlphaBlend = 0x07060706;  // src alpha, one minus src alpha
+    if (!(ps.exports & 1) || !Bits(s.Reg(kRbColorMask), 0, 4)) return false;
+    uint32_t depth = s.Reg(kRbDepthControl);
+    bool tested = Bits(depth, 1, 1);
+    bool writes_depth = tested && Bits(depth, 2, 1);
+    uint32_t blend = s.Reg(kRbBlendControl0) & 0x1FFF1FFF;
+    if (blend == kAlphaBlend) return tested;
+    return writes_depth && blend == kOpaque;
+}
+
+MotionMatch MatchMotion(MotionHistory& history, const State& s, const DrawArgs& a, const ShaderInfo& vs) {
+    constexpr uint32_t kObjectPosition = 128;  // a character's position, 825019E0
+    constexpr uint32_t kWorld = 88;  // the world matrix transposed, its translation in c88.w to c90.w (823815C0)
+    uint64_t stream = 0;
+    uint64_t first = 0;
+    if (!vs.fetches.empty() && a.streams) {
+        stream = uint64_t(uintptr_t(a.streams[0].data));
+        first = a.streams[0].first;
+    }
+    const uint64_t parts[6] = {uint64_t(uintptr_t(s.vs)), uint64_t(uintptr_t(a.indices)),
+                               uint64_t(a.count) << 32 | a.start, uint64_t(uint32_t(a.base_vertex)), stream, first};
+    uint64_t signature = Hash64(parts, sizeof(parts));
+    auto reads = [&](uint32_t constant) { return vs.constants[constant / 128] >> (constant / 2 % 64) & 1; };
+    // only characters set c128, other meshes leave the last one's there
+    bool world = reads(kWorld) && reads(kWorld + 2);
+    MotionMatch m;
+    m.placed = world || reads(kObjectPosition);
+    float pos[3];
+    for (uint32_t i = 0; i < 3 && m.placed; i++) {
+        const uint8_t* at = world ? s.consts + (kWorld + i) * 16 + 12 : s.consts + kObjectPosition * 16 + i * 4;
+        pos[i] = std::bit_cast<float>(Be32(at));
+    }
+    MotionHistory::Draw& now = history.Record(signature, m.placed ? pos : nullptr, vs.constants, s.consts);
+    m.last = history.Match(now);
+    // the first person view's depth range (82502F48: 0.9 to 1) moves with the camera, which the depth can't reproject
+    uint32_t vte = s.Reg(kPaClVteCntl);
+    bool attached = Bits(vte, 5, 1) && s.RegF(kPaClVportXScale + 5) >= 0.5f;
+    m.mode = m.last ? 1 : 0;
+    if (!m.last && attached) m.mode = 3;
     return m;
 }
 

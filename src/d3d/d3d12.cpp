@@ -4470,17 +4470,9 @@ bool D3D12Backend::EnsureMotionTargets(uint32_t w, uint32_t h, uint32_t samples)
     return true;
 }
 
-// a draw that writes depth and its colour unblended, or a depth tested one blended by its alpha (foliage, grass)
+// WritesMotion's, while the camera's pass takes motion
 bool D3D12Backend::MotionWanted(const State& s, const ShaderInfo& ps) const {
-    constexpr uint32_t kOpaque = 0x00010001;
-    constexpr uint32_t kAlphaBlend = 0x07060706;  // src alpha, one minus src alpha
-    if (!motion_.active || !(ps.exports & 1) || !Bits(s.Reg(kRbColorMask), 0, 4)) return false;
-    uint32_t depth = s.Reg(kRbDepthControl);
-    bool tested = Bits(depth, 1, 1);
-    bool writes_depth = tested && Bits(depth, 2, 1);
-    uint32_t blend = s.Reg(kRbBlendControl0) & 0x1FFF1FFF;
-    if (blend == kAlphaBlend) return tested;
-    return writes_depth && blend == kOpaque;
+    return motion_.active && WritesMotion(s, ps);
 }
 
 // the draw's vertex constants last frame when a draw of the same signature and object matches, else none
@@ -4492,44 +4484,20 @@ void D3D12Backend::BindMotion(const State& s, const DrawArgs& a, const ShaderInf
         if (Latch(binds_.roots[kRootMotion], mc)) cl_->SetGraphicsRootConstantBufferView(kRootMotion, mc);
         return;
     }
-    constexpr uint32_t kObjectPosition = 128;  // a character's position, 825019E0
-    constexpr uint32_t kWorld = 88;  // the world matrix transposed, its translation in c88.w to c90.w (823815C0)
-    uint64_t stream = 0;
-    uint64_t first = 0;
-    if (!vs.fetches.empty() && a.streams) {
-        stream = uint64_t(uintptr_t(a.streams[0].data));
-        first = a.streams[0].first;
-    }
-    const uint64_t parts[6] = {uint64_t(uintptr_t(s.vs)), uint64_t(uintptr_t(a.indices)),
-                               uint64_t(a.count) << 32 | a.start, uint64_t(uint32_t(a.base_vertex)), stream, first};
-    uint64_t signature = Hash64(parts, sizeof(parts));
-    auto reads = [&](uint32_t constant) { return vs.constants[constant / 128] >> (constant / 2 % 64) & 1; };
-    // only characters set c128, other meshes leave the last one's there
-    bool world = reads(kWorld) && reads(kWorld + 2);
-    bool placed = world || reads(kObjectPosition);
-    float pos[3];
-    for (uint32_t i = 0; i < 3 && placed; i++) {
-        const uint8_t* at = world ? s.consts + (kWorld + i) * 16 + 12 : s.consts + kObjectPosition * 16 + i * 4;
-        pos[i] = std::bit_cast<float>(Be32(at));
-    }
-    MotionHistory::Draw& now = motion_history_.Record(signature, placed ? pos : nullptr, vs.constants, s.consts);
-    const MotionHistory::Draw* last = motion_history_.Match(now);
+    MotionMatch m = MatchMotion(motion_history_, s, a, vs);
     D3D12_GPU_VIRTUAL_ADDRESS consts = const_gpu_[kRootVsConsts];
-    if (last) {
+    if (m.last) {
         Alloc up = Upload(kConstBytes, kCbAlign);
-        motion_history_.Copy(*last, up.cpu);
+        motion_history_.Copy(*m.last, up.cpu);
         consts = up.gpu;
         motion_.matched++;
-        if (cap_) CapMotionMatch(vs.constants, s.consts, up.cpu, placed);
+        if (cap_) CapMotionMatch(vs.constants, s.consts, up.cpu, m.placed);
     } else if (cap_) {
-        std::fprintf(cap_, "     motion %s: no match, left to the depth's reprojection\n", placed ? "placed" : "in order");
+        const char* how = m.placed ? "placed" : "in order";
+        std::fprintf(cap_, "     motion %s: no match, left to the depth's reprojection\n", how);
     }
     motion_.draws++;
-    // the first person view's depth range (82502F48: 0.9 to 1) moves with the camera, which the depth can't reproject
-    uint32_t vte = s.Reg(kPaClVteCntl);
-    bool attached = Bits(vte, 5, 1) && s.RegF(kPaClVportXScale + 5) >= 0.5f;
-    uint32_t mode = last ? 1 : 0;
-    if (!last && attached) mode = 3;
+    uint32_t mode = m.mode;
     if (Latch(binds_.roots[kRootPrevConsts], consts)) cl_->SetGraphicsRootConstantBufferView(kRootPrevConsts, consts);
     D3D12_GPU_VIRTUAL_ADDRESS mc = motion_.consts[mode];
     if (Latch(binds_.roots[kRootMotion], mc)) cl_->SetGraphicsRootConstantBufferView(kRootMotion, mc);
