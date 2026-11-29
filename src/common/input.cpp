@@ -58,10 +58,6 @@ constexpr uint32_t kPlayerWeaponObject = 0x2CC;
 constexpr uint32_t kPlayerWeapon = 0x2D8;  // current weapon id
 constexpr uint32_t kPlayerStance = 0x428;  // 1 stands
 constexpr uint32_t kPlayerAutoAim = 0x55C;  // u8, the profile's shooting helper and script SetAutoAimActive
-constexpr uint32_t kPlayerLean = 0x7A8;
-constexpr uint32_t kPlayerYawDelta = 0x7B8;
-constexpr uint32_t kPlayerPitchLag = 0x7BC;  // up to 2 degrees, 4 per second
-constexpr uint32_t kPlayerYawLag = 0x7C4;
 constexpr uint32_t kPlayerPendingSlot = 0x85C;  // queued slot switch, slot + 1
 constexpr uint32_t kPlayerEvolutions = 0x880;  // active modes +0x68: bit 0 feral run, bit 1 the visions
 constexpr uint32_t kEvolutionsActive = 0x68;
@@ -305,9 +301,6 @@ void ToggleHud() {
     if (g_scene_hid_hud || InCutscene(g_local_player)) return;
     W32(slot, shown ? 0 : 1);
 }
-
-// looking with the mouse
-bool RawLook() { return fcip::MouseLookActive() && K::KbmActive(); }
 
 // aiming down the sights or a scope
 bool Zoomed(uint32_t player) {
@@ -590,7 +583,6 @@ PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_Feral));
 PPC_EXTERN_FUNC(GUEST_ORIG(CAimHelper_AutoAim));
 PPC_EXTERN_FUNC(GUEST_ORIG(CAimHelper_Update));
 PPC_EXTERN_FUNC(GUEST_ORIG(CAimHelper_TurnSpeeds));
-PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_UpdateLookBones));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_UpdateView));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_ProcessView));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_Destruct));
@@ -759,22 +751,7 @@ PPC_FUNC(GUEST(CAimHelper_Update)) {
     GyroLook(cmd, client.split);
 }
 
-// (this), local player only: looking with the mouse, a second pass sees no pitch change, so the lag stays zero and
-// the lean steps once
-PPC_FUNC(GUEST(CPlayer_UpdateLookBones)) {
-    uint32_t player = uint32_t(ctx.r[3]);
-    bool raw = player && player == g_local_player && RawLook();
-    float lean = raw ? GF(player + kPlayerLean) : 0.0f;
-    GUEST_ORIG(CPlayer_UpdateLookBones)(ctx, base);
-    if (!raw) return;
-    WF(player + kPlayerLean, lean);
-    WF(player + kPlayerPitchLag, 0.0f);
-    ctx.r[3] = player;
-    GUEST_ORIG(CPlayer_UpdateLookBones)(ctx, base);
-}
-
-// (this): its weapon yaw lag, zeroed like the pitch one. Noclip moves the player first, so the camera and the weapon
-// built from its position this frame agree
+// (this): noclip moves the player first, so the camera and the weapon built from its position this frame agree
 PPC_FUNC(GUEST(CPlayer_UpdateView)) {
     uint32_t player = uint32_t(ctx.r[3]);
     bool local = player && player == g_local_player;
@@ -782,9 +759,6 @@ PPC_FUNC(GUEST(CPlayer_UpdateView)) {
     if (local && cmd && fcip::g_noclip_move) fcip::g_noclip_move(ctx, player, cmd);
     if (local && fcip::g_play_tick) fcip::g_play_tick(ctx);
     GUEST_ORIG(CPlayer_UpdateView)(ctx, base);
-    if (!local || !RawLook()) return;
-    WF(player + kPlayerYawDelta, 0.0f);
-    WF(player + kPlayerYawLag, 0.0f);
 }
 
 // (this, cmd) applies this frame's look to the entity; the camera, the weapon yaw and the look bones were already built
