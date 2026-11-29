@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "app/app.h"
 #include "common/gyro.h"
@@ -760,6 +761,20 @@ PPC_FUNC(GUEST(CPlayer_UpdateView)) {
     if (local && fcip::g_play_tick) fcip::g_play_tick(ctx);
     GUEST_ORIG(CPlayer_UpdateView)(ctx, base);
 }
+
+// r31 the player, as CPlayer::UpdateView turns the animated head bone into its camera's angles, which trails the
+// look: looking with the mouse takes multiplayer's path instead, the entity's own angles
+thread_local bool g_raw_view = false;
+
+bool RawViewAngles(PPCContext& ctx, uint8_t*) {
+    uint32_t player = uint32_t(ctx.r[31]);
+    bool local = player && player == g_local_player && !InCutscene(player);
+    g_raw_view = local && fcip::MouseLookActive() && K::KbmActive();
+    return g_raw_view;
+}
+
+// that path then raises the eye to the height at player +0xAEC, which the head bone's path never does
+bool RawViewKeepsHeight(PPCContext&, uint8_t*) { return std::exchange(g_raw_view, false); }
 
 // (this, cmd) applies this frame's look to the entity; the camera, the weapon yaw and the look bones were already built
 // from last frame's, so all of them show it next frame, as on the console

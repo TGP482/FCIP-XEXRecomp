@@ -549,6 +549,19 @@ call = "JoinMissingUserMap"
 on_true = 0x82228460
 regs = ["r10", "r27"]
 
+# instruction hooks, defined in src/common/input.cpp
+[[hook]]  # r31 the player, as CPlayer::UpdateView starts the head bone's path to the camera angles
+at = 0x8225DAEC
+call = "RawViewAngles"
+on_true = 0x8225DAA0
+regs = ["r31"]
+
+[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it
+at = 0x8225DAD4
+call = "RawViewKeepsHeight"
+on_true = 0x8225DB38
+regs = ["r31"]
+
 # Title Update 1 (TU_1AL61US_0000004000000.0000000000081): the game code is built patched by it when it is in assets
 [[update]]
 sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"

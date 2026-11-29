@@ -393,6 +393,19 @@ at = 0x8235E354
 call = "ImageQuad"
 regs = ["r1"]
 
+# instruction hooks, defined in src/common/input.cpp
+[[hook]]  # r31 the player, as CPlayer::UpdateView starts the head bone's path to the camera angles
+at = 0x821637C8
+call = "RawViewAngles"
+on_true = 0x8216377C
+regs = ["r31"]
+
+[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it
+at = 0x821637B0
+call = "RawViewKeepsHeight"
+on_true = 0x82163814
+regs = ["r31"]
+
 # Title Update 1 (TU_1AL61US_0000004000000.0000000000081): the game code is built patched by it when it is in assets
 [[update]]
 sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
