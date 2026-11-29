@@ -1,0 +1,195 @@
+#include "d3d/renderer_common.h"
+
+#include <wrl/client.h>
+
+#include <cstring>
+#include <cwchar>
+#include <vector>
+
+#include "common/render_pass.h"
+#include "gpu/backend_common.h"
+
+namespace gpu {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr float kSdrWhiteUnit = 0.08f;  // Windows' SDR white level: 1000 is 80 nits
+
+// a channel of 0xRRGGBB, 0 to 1
+float Channel(uint32_t rgb, uint32_t shift) { return float(rgb >> shift & 0xFF) / 255.0f; }
+
+// triangles a strip of count indices draws, restarting at all ones indices when cut; byte order keeps all ones
+uint32_t StripTriangles(const DrawArgs& a, uint32_t count, bool cut) {
+    if (!cut || !a.indices) return count > 2 ? count - 2 : 0;
+    uint32_t size = a.index32 ? 4 : 2;
+    uint32_t triangles = 0;
+    uint32_t run = 0;
+    for (uint32_t i = 0; i < a.count; i++) {
+        const uint8_t* p = a.indices + i * size;
+        bool restart = p[0] == 0xFF && p[1] == 0xFF && (size == 2 || (p[2] == 0xFF && p[3] == 0xFF));
+        run = restart ? 0 : run + 1;
+        if (run >= 3) triangles++;
+    }
+    return triangles;
+}
+
+// Colour blind modes: Machado 2009 simulation at full severity, then Fidaner's daltonize, which moves the difference
+// the eye loses into channels it still sees. Rows of protanopia, deuteranopia, tritanopia.
+constexpr float kColourBlindSimulate[3][9] = {
+    {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f, -0.003882f, -0.048116f, 1.051998f},
+    {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f, -0.011820f, 0.042940f, 0.968881f},
+    {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f, 0.004733f, 0.691367f, 0.303900f},
+};
+constexpr float kColourBlindShift[3][9] = {
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {1, 0, 0.7f, 0, 1, 0.7f, 0, 0, 0},
+};
+
+}  // namespace
+
+bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++) {
+        ComPtr<IDXGIOutput> output;
+        for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++) {
+            ComPtr<IDXGIOutput6> output6;
+            if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc))) continue;
+            if (desc.Monitor == mon) return true;
+        }
+    }
+    return false;
+}
+
+float SdrWhiteNits(HMONITOR mon) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (!GetMonitorInfoW(mon, &info)) return kDefaultPaperNits;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+        return kDefaultPaperNits;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    LONG queried = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(),
+                                      nullptr);
+    if (queried != ERROR_SUCCESS) return kDefaultPaperNits;
+    for (UINT32 i = 0; i < path_count; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+        if (std::wcscmp(source.viewGdiDeviceName, info.szDevice) != 0) continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = sizeof(white);
+        white.header.adapterId = paths[i].targetInfo.adapterId;
+        white.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) break;
+        return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
+    }
+    return kDefaultPaperNits;
+}
+
+uint8_t FogMode(uint32_t blend_control) {
+    constexpr uint32_t kOne = 1;
+    constexpr uint32_t kSrcColour = 4;
+    constexpr uint32_t kInvSrcAlpha = 7;
+    constexpr uint32_t kDestColour = 8;
+    uint32_t src = Bits(blend_control, 0, 5);
+    uint32_t dst = Bits(blend_control, 8, 5);
+    if (dst == kOne) return fcip::kFogFade;
+    if (src == kDestColour || dst == kSrcColour) return fcip::kFogWhite;
+    if (src == kOne && dst == kInvSrcAlpha) return fcip::kFogScatterAlpha;
+    return fcip::kFogScatter;
+}
+
+void OcclusionConstants(const OcclusionArgs& a, const DrawConstants& d, const RECT& rect, uint32_t w,
+                        uint32_t h, float c[kAoConstants]) {
+    // a pixel centre's host ndc back through the viewport to the title's
+    float nx = 2.0f / float(w) / d.ndc_scale[0];
+    float ny = -2.0f / float(h) / d.ndc_scale[1];
+    float ox = (-1 - d.ndc_offset[0]) / d.ndc_scale[0];
+    float oy = (1 - d.ndc_offset[1]) / d.ndc_scale[1];
+    // the host holds ndc depth * zs + zo
+    float zs = d.ndc_scale[2];
+    float zo = d.ndc_offset[2];
+    float vw = float(rect.right - rect.left);
+    float vh = float(rect.bottom - rect.top);
+    const float out[kAoConstants] = {a.proj[0], a.proj[1], a.proj[2], a.proj[3],
+                                     a.m32 * zs, zo - a.m22 * zs, 0, 0,
+                                     nx, ny, ox, oy,
+                                     float(rect.left), float(rect.top), vw, vh,
+                                     kAoRadius, kAoMaxSpan * vh, 0, 0,
+                                     a.fog_scale, a.fog_bias, 0, 0,
+                                     Channel(a.fog_colour, 16), Channel(a.fog_colour, 8), Channel(a.fog_colour, 0), 0};
+    std::memcpy(c, out, sizeof(out));
+}
+
+bool DepthFormat(xenos::TexFormat f) {
+    return f == xenos::TexFormat::k_24_8 || f == xenos::TexFormat::k_24_8_FLOAT || f == xenos::TexFormat::k_32_FLOAT;
+}
+
+bool AlbedoFormat(xenos::TexFormat f) {
+    switch (f) {
+        case xenos::TexFormat::k_1_5_5_5:
+        case xenos::TexFormat::k_5_6_5:
+        case xenos::TexFormat::k_8_8_8_8:
+        case xenos::TexFormat::k_4_4_4_4:
+        case xenos::TexFormat::k_DXT1:
+        case xenos::TexFormat::k_DXT2_3:
+        case xenos::TexFormat::k_DXT4_5:
+        case xenos::TexFormat::k_8_8_8_8_AS_16_16_16_16:
+        case xenos::TexFormat::k_DXT1_AS_16_16_16_16:
+        case xenos::TexFormat::k_DXT2_3_AS_16_16_16_16:
+        case xenos::TexFormat::k_DXT4_5_AS_16_16_16_16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int32_t CulledWinding(uint32_t su_mode) {
+    int32_t front = Bits(su_mode, 2, 1) ? 1 : -1;
+    if (Bits(su_mode, 0, 1)) return front;
+    if (Bits(su_mode, 1, 1)) return -front;
+    return 0;
+}
+
+uint32_t TriangleVertices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY topo, uint32_t count, bool cut) {
+    uint32_t triangles = 0;
+    if (topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) triangles = count / 3;
+    if (topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) triangles = StripTriangles(a, count, cut);
+    return triangles * 3;
+}
+
+float Halton(uint32_t i, uint32_t b) {
+    float f = 1;
+    float r = 0;
+    for (; i; i /= b) {
+        f /= float(b);
+        r += f * float(i % b);
+    }
+    return r;
+}
+
+std::array<float, 9> ColourBlindMatrix(uint32_t mode) {
+    const float* sim = kColourBlindSimulate[mode - 1];
+    const float* shift = kColourBlindShift[mode - 1];
+    std::array<float, 9> m{};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            float lost = 0;
+            for (int k = 0; k < 3; k++) lost += shift[r * 3 + k] * (float(k == c) - sim[k * 3 + c]);
+            m[r * 3 + c] = float(r == c) + lost;
+        }
+    }
+    return m;
+}
+
+}  // namespace gpu
