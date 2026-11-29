@@ -327,8 +327,6 @@ void MouseLook(uint32_t cmd) {
     bool running = prev && now - prev <= kGameplayTimeoutMs;
     if (!cmd || !running || !fcip::MouseLookActive() || (dx == 0 && dy == 0)) return;
     if (InCutscene(g_local_player)) return;
-    // Steam turns the pad's stick into mouse motion, the pad already looks
-    if (K::PadRecent()) return;
     K::NoteKbm();
     const fcip::Settings& s = fcip::Get();
     bool aiming = Zoomed(g_local_player);
