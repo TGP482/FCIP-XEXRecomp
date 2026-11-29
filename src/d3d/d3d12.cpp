@@ -66,6 +66,11 @@ std::string VariantHlsl(ShaderStage stage, const uint32_t* code, size_t dwords, 
         profile = stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
         return TranslateShader(stage, code, dwords, opt, info, ShaderTarget::Dxbc);
     }
+    // Vulkan's: SPIR-V through DXC
+    if (target == ShaderTarget::Spirv) {
+        profile = stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
+        return TranslateShader(stage, code, dwords, opt, info, ShaderTarget::Spirv);
+    }
     std::string hlsl = TranslateShader(stage, code, dwords, opt, info);
     bool rays = stage == ShaderStage::Pixel && opt.tex_flags[fcip::kShadowOut] == fcip::kShadowTraced;
     profile = L"vs_6_0";

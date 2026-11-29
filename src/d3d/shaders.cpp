@@ -650,6 +650,12 @@ public:
 private:
     bool Pixel() const { return stage_ == ShaderStage::Pixel; }
     bool Dxbc() const { return target_ == ShaderTarget::Dxbc; }
+    bool Spirv() const { return target_ == ShaderTarget::Spirv; }
+    // a texture or sampler register of the stage: SPIR-V puts each stage's in a set of its own
+    std::string Slot(char kind, uint32_t i) const {
+        if (!Spirv()) return F("%c%u", kind, i);
+        return F("%c%u, space%u", kind, i, Pixel() ? 2u : 1u);
+    }
     // the sampler register texture t's fetches take
     uint32_t SamplerSlot(uint32_t t) const { return Dxbc() ? info_.sampler_slots[t] : t; }
     void Line(const std::string& s) { body_ += std::string(indent_ * 4, ' ') + s + "\n"; }
@@ -1361,8 +1367,10 @@ std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
-    // DXBC has no register spaces: the vertex bytes take a texture slot
+    // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants
     if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
+    if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
+    if (Spirv() && Pixel()) s.replace(s.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
     s += stage;
     s += R"(static bool pn;
 static bool pn_set;
@@ -1399,10 +1407,14 @@ void CommitAlu() {
     if (opt_.motion && !Pixel()) s += kMotionPrelude;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
-        s += F("%s<float4> t%u : register(t%u);\n", kTypes[info_.textures[i].dimension & 3], i, i);
-        if (SamplerSlot(i) == i) s += F("SamplerState s%u : register(s%u);\n", i, i);
+        const char* type = kTypes[info_.textures[i].dimension & 3];
+        s += F("%s<float4> t%u : register(%s);\n", type, i, Slot('t', i).c_str());
+        if (SamplerSlot(i) == i) s += F("SamplerState s%u : register(%s);\n", i, Slot('s', i).c_str());
     }
-    if (sun_maps_) s += F("Texture2D<float4> t_sun[%u] : register(t%u);\n", fcip::kSunMaps, fcip::kSunFirstSlot);
+    if (sun_maps_) {
+        std::string slot = Slot('t', fcip::kSunFirstSlot);
+        s += F("Texture2D<float4> t_sun[%u] : register(%s);\n", fcip::kSunMaps, slot.c_str());
+    }
     if (sun_soft_ || ray_slots_) s += kPixelTurnPrelude;
     if (sun_soft_) s += kSunSoftPrelude;
     if (ray_slots_) {
@@ -1419,9 +1431,9 @@ void CommitAlu() {
     if (Albedo()) s += "static float4 g_albedo = 0;\nstatic bool g_albedo_set = false;\n";
     if (OceanXbox()) s += kOceanXboxPrelude;
     if (Blur()) s += kBlurPrelude;
-    if (FogIn()) s += F("Texture2D<float4> t_fog : register(t%u);\n", fcip::kFogSlot);
+    if (FogIn()) s += F("Texture2D<float4> t_fog : register(%s);\n", Slot('t', fcip::kFogSlot).c_str());
     if (CausticsScreen() >= 0 || CausticsUnder()) {
-        s += F("Texture2D<float4> t_caustics : register(t%u);\n", fcip::kCausticsSlot);
+        s += F("Texture2D<float4> t_caustics : register(%s);\n", Slot('t', fcip::kCausticsSlot).c_str());
         s += fcip::kCausticsFadeHlsl;
         s += kCausticsWaterPrelude;
     }
