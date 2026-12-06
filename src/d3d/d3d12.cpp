@@ -158,6 +158,7 @@ constexpr uint32_t kSamplerCount = 2048;
 constexpr uint32_t kRtvCount = 1024;
 constexpr uint32_t kDsvCount = 256;
 constexpr uint32_t kQueryCount = kQuerySlots;
+constexpr DXGI_FORMAT kGammaLutFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
 constexpr uint32_t kVsTextures = 16;
 constexpr uint32_t kPsTextures = 32;
 constexpr uint32_t kTextureViews = 16384;  // made views kept for copying, started over when full
@@ -760,6 +761,7 @@ public:
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void Present(const uint32_t front[6]) override;
+    void SetGamma(const uint16_t* ramp) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
@@ -927,6 +929,7 @@ private:
     };
     bool EnsureSmaaLookups();
     bool CreateLookupTexture(ComPtr<ID3D12Resource>& r, const SmaaLookup& l);
+    ID3D12Resource* GammaLut();
     bool EnsureSmaaTargets(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool CreateSmaaTarget(int i, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool DrawSmaaPasses(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h, const char* hlsl);
@@ -1101,6 +1104,10 @@ private:
     // SMAA: edges, blend weights and the blended frame, at the frame's size; its area and search lookups
     ComPtr<ID3D12Resource> smaa_[kSmaaTargets];
     ComPtr<ID3D12Resource> smaa_lut_[2];
+    // the title's gamma ramp (red, green, blue) and its lookup, made at the next frame shown
+    std::array<uint16_t, 3 * 256> ramp_{};
+    bool ramp_dirty_ = false;
+    ComPtr<ID3D12Resource> gamma_lut_;
     D3D12_RESOURCE_STATES smaa_state_[kSmaaTargets] = {};
     uint32_t smaa_w_ = 0;
     uint32_t smaa_h_ = 0;
@@ -5876,9 +5883,11 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
         }
         cl_->OMSetRenderTargets(1, &target, FALSE, nullptr);
     }
+    ID3D12Resource* lut = GammaLut();
     fcip::Box box = fcip::FrameBox(float(swap_w_), float(swap_h_));
     uint32_t views = AllocViews(kPsTextures);
-    NullViews(views + 1, kPsTextures - 1);
+    ShaderView(lut, kGammaLutFormat, views + 1);
+    NullViews(views + 2, kPsTextures - 2);
     D3D12_SHADER_RESOURCE_VIEW_DESC v{};
     v.Format = fmt;
     v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -5892,6 +5901,7 @@ void D3D12Backend::BlitToSwap(ID3D12Resource* src, D3D12_RESOURCE_STATES& state,
         std::array<float, 9> colour = ColourBlindMatrix(mode);
         for (int row = 0; row < 3; row++) std::memcpy(cb + 8 + row * 4, colour.data() + row * 3, 3 * sizeof(float));
     }
+    cb[15] = lut ? 1.0f : 0.0f;
     D3D12_GPU_VIRTUAL_ADDRESS addr = UploadConstants(cb, sizeof(cb));
     D3D12_VIEWPORT vp{box.x, box.y, box.w, box.h, 0, 1};
     D3D12_RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
@@ -5947,6 +5957,27 @@ bool D3D12Backend::CreateLookupTexture(ComPtr<ID3D12Resource>& r, const SmaaLook
     UploadRows(r.Get(), 0, std::vector<uint8_t>(l.data, l.data + size_t(row) * l.h), row);
     Transition(r.Get(), st, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     return true;
+}
+
+void D3D12Backend::SetGamma(const uint16_t* ramp) {
+    std::copy_n(ramp, ramp_.size(), ramp_.begin());
+    ramp_dirty_ = true;
+}
+
+// the ramp as 256 texels, null until the title sets one
+ID3D12Resource* D3D12Backend::GammaLut() {
+    if (!std::exchange(ramp_dirty_, false)) return gamma_lut_.Get();
+    std::array<uint16_t, 256 * 4> texels;
+    for (uint32_t i = 0; i < 256; i++) {
+        texels[i * 4] = ramp_[i];
+        texels[i * 4 + 1] = ramp_[256 + i];
+        texels[i * 4 + 2] = ramp_[512 + i];
+        texels[i * 4 + 3] = 0xFFFF;
+    }
+    if (gamma_lut_) Release(std::move(gamma_lut_));
+    const SmaaLookup l{kGammaLutFormat, 256, 1, 8, reinterpret_cast<const uint8_t*>(texels.data())};
+    if (!CreateLookupTexture(gamma_lut_, l)) gamma_lut_.Reset();
+    return gamma_lut_.Get();
 }
 
 // SMAA's own targets: edges, then blend weights, then the blended frame in the frame's format
