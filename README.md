@@ -73,6 +73,17 @@ System Link can be played online by connecting directly to the host's IP address
 - Enter the host's IP address in **Online Join IP**, from the Multiplayer menu or the Settings overlay.
 - From the System Link menu, join the host's session from the list.
 
+### Hosting a Game Session
+As the host, you must port forward the following ports on your router so other players can connect to you:
+
+| Protocol | Port |
+|----------|------|
+| UDP      | 1000 |
+| UDP      | 1005 |
+
+> [!TIP]
+> If you're unable to port forward, such as when your connection is behind CGNAT, or would like to keep your IP address private, you can use a virtual LAN service to play together instead.
+
 ## System Requirements
 
 ### Minimum
