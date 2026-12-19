@@ -3495,7 +3495,8 @@ void D3D11Backend::CapSave(ID3D11ShaderResourceView* srv, uint32_t samples, bool
 void D3D11Backend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v) {
     if (!cap_shaders_.insert(v).second) return;
     ShaderInfo info;
-    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Dxbc);
+    const wchar_t* profile = nullptr;
+    std::string hlsl = VariantHlsl(sh->stage, sh->code.data(), sh->code.size(), opt, info, profile, ShaderTarget::Dxbc);
     std::filesystem::path dir = cap_dir_ / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

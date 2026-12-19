@@ -5172,7 +5172,9 @@ void VulkanBackend::CapSave(Image& src, VkImageView view, uint32_t samples, bool
 void VulkanBackend::CapShader(const Shader* sh, const ShaderOptions& opt, const Variant* v) {
     if (!cap_shaders_.insert(v).second) return;
     ShaderInfo info;
-    std::string hlsl = TranslateShader(sh->stage, sh->code.data(), sh->code.size(), opt, info, ShaderTarget::Spirv);
+    const wchar_t* profile = nullptr;
+    std::string hlsl =
+        VariantHlsl(sh->stage, sh->code.data(), sh->code.size(), opt, info, profile, ShaderTarget::Spirv);
     std::filesystem::path dir = cap_dir_ / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

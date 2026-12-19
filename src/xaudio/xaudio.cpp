@@ -37,6 +37,8 @@ constexpr uint32_t kFrame = 256;        // samples per channel the engine mixes 
 constexpr uint32_t kMasterChannels = 6;  // front left, front right, centre, LFE, back left, back right
 constexpr uint32_t kMaxChannels = 8;
 constexpr uint32_t kHandleBytes = 0x100;
+constexpr uint32_t kSourcePartAt = 0x80;  // the source methods' object, inside the voice's block
+constexpr uint32_t kVtableBytes = 0x80;
 constexpr uint32_t kOk = 0;
 constexpr uint32_t kFail = 0x80004005;        // E_FAIL
 constexpr uint32_t kInvalidArg = 0x80070057;  // E_INVALIDARG
@@ -70,11 +72,16 @@ constexpr uint32_t kXmaStream = 0x08;
 constexpr uint32_t kXmaStreamBytes = 8;
 constexpr uint32_t kXmaStreamChannels = 0x04;
 constexpr uint32_t kSourceEffects = 0x44;
+// packet done callback fn({context, packet context, status}) and its context
+XDK_VALUE kSourceDoneCallback = XDK_XAudio_SourceDoneCallback;
+XDK_VALUE kSourceDoneContext = XDK_XAudio_SourceDoneContext;
+constexpr uint32_t kDoneInfoBytes = 12;
+constexpr uint32_t kAborted = 0x80004004;  // E_ABORT, a flushed packet's status
 // 16 bit PCM is 1 in every build, the other numbers move between builds
 constexpr uint32_t kTypePcm = 1;
-constexpr uint32_t kTypePcm8 = XDK_XAudio_SourcePcm8;
-constexpr uint32_t kTypeFloat = XDK_XAudio_SourceFloat;
-constexpr uint32_t kTypeXma = XDK_XAudio_SourceXma;
+XDK_VALUE kTypePcm8 = XDK_XAudio_SourcePcm8;
+XDK_VALUE kTypeFloat = XDK_XAudio_SourceFloat;
+XDK_VALUE kTypeXma = XDK_XAudio_SourceXma;
 // submix voice init: its input format {u8 type, u8 channels, u32 rate}, then the channels its effects put out
 constexpr uint32_t kSubmixChannels = 0x01;
 constexpr uint32_t kSubmixRate = 0x04;
@@ -87,11 +94,19 @@ constexpr uint32_t kPacketBytes = 0x04;
 constexpr uint32_t kPacketLoops = 0x08;
 constexpr uint32_t kPacketLoopStart = 0x0C;
 constexpr uint32_t kPacketLoopLength = 0x10;
+XDK_VALUE kPacketContext = XDK_XAudio_PacketContext;
+// the source part's 8 word packet: loop start and end, then where play starts and ends, in frames
+constexpr uint32_t kBufferLoopEnd = 0x10;
+constexpr uint32_t kBufferPlayBegin = 0x14;  // XACT seeks a stream here, the frames into its first buffer
+constexpr uint32_t kBufferPlayEnd = 0x18;    // 0 to the end
+constexpr uint32_t kBufferPacketContext = 0x1C;
 constexpr uint32_t kLoopForever = 0xFFFFFFFF;
 constexpr uint32_t kMaxLoops = 0xFF;
 // GetVoiceState: started, and running with packets
 constexpr uint8_t kStatePlaying = 0x01;
 constexpr uint8_t kStateStarted = 0x40;
+constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
+constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
 
 struct Voice;
 
@@ -112,6 +127,9 @@ struct Packet {
     uint32_t loops = 0;
     uint32_t loop_start = 0;  // frames
     uint32_t loop_end = 0;
+    uint32_t play_begin = 0;  // frames
+    uint32_t play_end = 0;
+    uint32_t context = 0;
 };
 
 // the library's reverb, run as the host's
@@ -136,6 +154,7 @@ struct GuestEffect {
 
 struct Voice {
     uint32_t handle = 0;
+    uint32_t refs = 1;
     bool source = false;
     uint8_t type = 0;
     uint32_t channels = 1;
@@ -152,6 +171,10 @@ struct Voice {
     double frame = 0;   // in the current packet, or in the XMA samples decoded
     double played = 0;  // source frames since the voice was made
     bool started = false;
+    bool pending = false;  // a deferred Start
+    bool ending = false;   // Discontinuity: stops once its packets are played
+    uint32_t done_callback = 0;
+    uint32_t done_context = 0;
     std::unique_ptr<audio::XmaDecoder> xma;
     std::vector<int16_t> pcm;  // XMA decoded, interleaved
     uint32_t xma_packet = 0;   // next XMA packet in the current buffer
@@ -163,10 +186,19 @@ struct Callback {
     uint32_t context;
 };
 
+struct Done {
+    uint32_t fn;
+    uint32_t context;
+    uint32_t packet;
+    uint32_t status;
+};
+
 std::recursive_mutex g_lock;
 std::unordered_map<uint32_t, std::unique_ptr<Voice>> g_voices;  // by the handle the title holds
 std::vector<Voice*> g_order;                                     // creation order, submixes mix in it
+Voice* g_master = nullptr;                                       // made when a title first asks for it
 std::unordered_map<uint32_t, Callback> g_callbacks;
+std::vector<Done> g_done;  // packets the mixer finished, their callbacks run outside g_lock
 uint32_t g_next_callback = 1;
 uint32_t g_engine_refs = 0;
 uint32_t g_next_effect = 0x80;
@@ -174,8 +206,10 @@ std::unordered_map<uint8_t, uint32_t> g_effect_create;  // registered id to its 
 std::mutex g_effect_lock;  // held while effect code runs, never together with g_lock
 std::once_flag g_started;
 
+// the voice itself, or its source methods' object
 Voice* Find(uint32_t handle) {
     auto it = g_voices.find(handle);
+    if (it == g_voices.end()) it = g_voices.find(handle - kSourcePartAt);
     return it != g_voices.end() ? it->second.get() : nullptr;
 }
 
@@ -202,8 +236,9 @@ std::vector<Output> ReadOutputs(uint32_t output) {
     uint32_t e = R32(output + 4);
     for (uint32_t i = 0; i < n && e; i++) {
         uint32_t dest = R32(e + i * 8);
-        if (dest && !Find(dest)) continue;
-        v.push_back({Find(dest), ReadMap(R32(e + i * 8 + 4))});
+        Voice* to = dest ? Find(dest) : nullptr;
+        if (dest && !to) continue;
+        v.push_back({to == g_master ? nullptr : to, ReadMap(R32(e + i * 8 + 4))});
     }
     return v;
 }
@@ -300,7 +335,8 @@ void ReadEffects(PPCContext& ctx, Voice& v, uint32_t chain) {
             v.effect = MakeGuestEffect(ctx, create, init, v.channels);
             if (v.effect) v.effect->index = i;
         } else {
-            LOGR("xaudio: effect %u not run, the voice plays dry", id);
+            static std::atomic<bool> logged = false;
+            if (!logged.exchange(true)) LOGR("xaudio: effect %u not run, the voice plays dry", id);
         }
     }
 }
@@ -337,16 +373,24 @@ uint32_t BlockAlign(const Voice& v) {
     return v.channels * 2;
 }
 
-// the voice's current packet starts over, or the next one; false once the queue is empty
+void DropPackets(Voice& v, uint32_t status, std::vector<Done>& done) {
+    if (v.done_callback)
+        for (const Packet& p : v.packets) done.push_back({v.done_callback, v.done_context, p.context, status});
+    v.packets.clear();
+}
+
+// the voice's current packet loops back, or the next one starts; false once the queue is empty
 bool NextPacket(Voice& v) {
     Packet& p = v.packets.front();
+    // a loop's XMA is decoded already, from the buffer's start
     if (p.loops) {
         if (p.loops != kLoopForever) p.loops--;
-        v.frame = v.type == kTypeXma ? 0 : p.loop_start;
-    } else {
-        v.packets.pop_front();
-        v.frame = 0;
+        v.frame = p.loop_start;
+        return true;
     }
+    if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
+    v.packets.pop_front();
+    v.frame = v.packets.empty() ? 0 : v.packets.front().play_begin;
     v.xma_packet = 0;
     v.pcm.clear();
     return !v.packets.empty();
@@ -365,6 +409,7 @@ float SourceSample(Voice& v, uint32_t f, uint32_t c) {
 bool XmaReady(Voice& v, uint32_t f) {
     const Packet& p = v.packets.front();
     uint32_t packets = p.bytes / kXmaPacketBytes;
+    if (p.play_end && f >= p.play_end) return false;
     while (v.pcm.size() / v.channels <= f) {
         if (v.xma_packet >= packets || !v.xma_budget) return false;
         v.xma_budget--;
@@ -373,15 +418,15 @@ bool XmaReady(Voice& v, uint32_t f) {
     return true;
 }
 
-// the frames the current packet plays to
+// the frames the current packet plays to; XMA's own end is where its decoding runs out
 uint32_t PacketEnd(Voice& v) {
     const Packet& p = v.packets.front();
-    if (v.type == kTypeXma) return ~0u;
-    uint32_t end = p.bytes / BlockAlign(v);
+    uint32_t end = v.type == kTypeXma ? ~0u : p.bytes / BlockAlign(v);
+    if (p.play_end) end = std::min(end, p.play_end);
     return p.loops && p.loop_end ? std::min(p.loop_end, end) : end;
 }
 
-bool FrameReady(Voice& v, uint32_t f) { return v.type == kTypeXma ? XmaReady(v, f) : f < PacketEnd(v); }
+bool FrameReady(Voice& v, uint32_t f) { return f < PacketEnd(v) && (v.type != kTypeXma || XmaReady(v, f)); }
 
 // decoding stops for the frame and picks up on the next, so the engine never waits on it
 void ReportXmaStall(const Voice& v) {
@@ -401,12 +446,12 @@ void RenderSource(Voice& v, float* out) {
     while (s < kFrame && !v.packets.empty()) {
         uint32_t f = uint32_t(v.frame);
         if (!FrameReady(v, f)) {
-            if (v.type == kTypeXma && !v.xma_budget) {
+            if (v.type == kTypeXma && !v.xma_budget && f < PacketEnd(v)) {
                 ReportXmaStall(v);
                 break;
             }
             if (++turns > kMaxTurns) {
-                v.packets.clear();
+                DropPackets(v, kOk, g_done);
                 break;
             }
             NextPacket(v);
@@ -479,6 +524,10 @@ void MixFrame(PPCContext& ctx, float* out) {
     {
         std::lock_guard lock(g_lock);
         for (Voice* v : g_order) {
+            if (v->ending && v->packets.empty()) {
+                v->started = false;
+                v->ending = false;
+            }
             if (!v->source || !v->started || v->packets.empty()) continue;
             Rendered r{v->handle, v->channels, v->effect, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)};
             RenderSource(*v, r.samples.data());
@@ -505,7 +554,21 @@ void MixFrame(PPCContext& ctx, float* out) {
         for (float& x : buf) x *= v->volume;
         Route(*v, buf.data(), channels, master);
     }
+    if (g_master)
+        for (float& x : master) x *= g_master->volume;
     std::copy(master.begin(), master.end(), out);
+}
+
+void RunDone(PPCContext& ctx, const std::vector<Done>& done) {
+    if (done.empty()) return;
+    uint32_t info = mem::AllocSystem(kDoneInfoBytes);
+    for (const Done& d : done) {
+        W32(info, d.context);
+        W32(info + 4, d.packet);
+        W32(info + 8, d.status);
+        CallGuest(ctx, d.fn, {info});
+    }
+    mem::FreeSystem(info);
 }
 
 void RunCallbacks(PPCContext& ctx) {
@@ -540,6 +603,12 @@ void StartMixer() {
             }
             RunCallbacks(ctx);
             MixFrame(ctx, frame.data());
+            std::vector<Done> done;
+            {
+                std::lock_guard lock(g_lock);
+                done.swap(g_done);
+            }
+            RunDone(ctx, done);
             audio::Submit(frame.data(), kFrame);
         }
     });
@@ -557,20 +626,132 @@ uint32_t XmaChannels(uint32_t init) {
     return total;
 }
 
+// a source's format, which its init starts with
+uint32_t ReadFormat(Voice& v, uint32_t format) {
+    uint8_t type = R8(format + kSourceType);
+    bool xma = type == kTypeXma;
+    if (!xma && type != kTypePcm && type != kTypePcm8 && type != kTypeFloat) {
+        LOGE("xaudio: source voice type %u not understood", type);
+        return kInvalidArg;
+    }
+    uint32_t channels = xma ? XmaChannels(format) : R8(format + kPcmChannels);
+    uint32_t rate = R32(format + (xma ? kXmaStream : kPcmRate));
+    if (!channels || channels > kMaxChannels || !rate) return kInvalidArg;
+    v.type = type;
+    v.channels = channels;
+    v.rate = rate;
+    v.xma = xma ? std::make_unique<audio::XmaDecoder>(rate, channels) : nullptr;
+    return kOk;
+}
+
+// Voices are guest objects shaped like the library's: titles that inline a wrapper call the voice's methods through
+// its vtables, which hold the wrappers the host replaces
+
+struct Slot {
+    uint32_t offset;
+    uint32_t fn;
+};
+
+uint32_t MakeVtable(const std::vector<Slot>& slots) {
+    uint32_t vt = mem::AllocSystem(kVtableBytes);
+    std::memset(HostPtr(vt), 0, kVtableBytes);
+    for (const Slot& s : slots)
+        if (s.offset < kVtableBytes) W32(vt + s.offset, s.fn);
+    return vt;
+}
+
+void SetEffectStateMethod(PPCContext& ctx, uint8_t*);
+void GetFormatMethod(PPCContext& ctx, uint8_t*);
+void SubmitBufferMethod(PPCContext& ctx, uint8_t*);
+
+std::vector<Slot> VoiceSlots() {
+    std::vector<Slot> s;
+#ifdef SUB_XAudioVoice_AddRef
+    s.push_back({XDK_XAudioVoiceSlot_AddRef, SYM(XAudioVoice_AddRef)});
+#endif
+#ifdef SUB_XAudioVoice_Release
+    s.push_back({XDK_XAudioVoiceSlot_Release, SYM(XAudioVoice_Release)});
+#endif
+    // titles that inline it leave no wrapper to point at
+    s.push_back({XDK_XAudioVoiceSlot_SetEffectState, dispatch::HostThunk(SetEffectStateMethod)});
+    s.push_back({XDK_XAudioVoiceSlot_GetFormat, dispatch::HostThunk(GetFormatMethod)});
+#ifdef SUB_XAudioVoice_SetEffectParam
+    s.push_back({XDK_XAudioVoiceSlot_SetEffectParam, SYM(XAudioVoice_SetEffectParam)});
+#endif
+#ifdef SUB_XAudioVoice_SetVoiceOutput
+    s.push_back({XDK_XAudioVoiceSlot_SetVoiceOutput, SYM(XAudioVoice_SetVoiceOutput)});
+#endif
+#ifdef SUB_XAudioVoice_SetVoiceOutputVolume
+    s.push_back({XDK_XAudioVoiceSlot_SetVoiceOutputVolume, SYM(XAudioVoice_SetVoiceOutputVolume)});
+#endif
+#ifdef SUB_XAudioVoice_GetVoiceState
+    s.push_back({XDK_XAudioVoiceSlot_GetVoiceState, SYM(XAudioVoice_GetVoiceState)});
+#endif
+#ifdef SUB_XAudioVoice_Stop
+    s.push_back({XDK_XAudioVoiceSlot_Stop, SYM(XAudioVoice_Stop)});
+#endif
+#ifdef SUB_XAudioVoice_SetVolume
+    s.push_back({XDK_XAudioVoiceSlot_SetVolume, SYM(XAudioVoice_SetVolume)});
+#endif
+    return s;
+}
+
+std::vector<Slot> SourceSlots() {
+    std::vector<Slot> s;
+#ifdef SUB_XAudioSourceVoice_SubmitPacket
+    s.push_back({XDK_XAudioSourceSlot_SubmitPacket, SYM(XAudioSourceVoice_SubmitPacket)});
+#endif
+    s.push_back({XDK_XAudioSourceSlot_SubmitBuffer, dispatch::HostThunk(SubmitBufferMethod)});
+#ifdef SUB_XAudioSourceVoice_Discontinuity
+    s.push_back({XDK_XAudioSourceSlot_Discontinuity, SYM(XAudioSourceVoice_Discontinuity)});
+#endif
+#ifdef SUB_XAudioSourceVoice_GetPacketPosition
+    s.push_back({XDK_XAudioSourceSlot_GetPacketPosition, SYM(XAudioSourceVoice_GetPacketPosition)});
+#endif
+#ifdef SUB_XAudioSourceVoice_SetPacketPosition
+    s.push_back({XDK_XAudioSourceSlot_SetPacketPosition, SYM(XAudioSourceVoice_SetPacketPosition)});
+#endif
+#ifdef SUB_XAudioSourceVoice_SetPacketLoopCount
+    s.push_back({XDK_XAudioSourceSlot_SetPacketLoopCount, SYM(XAudioSourceVoice_SetPacketLoopCount)});
+#endif
+#ifdef SUB_XAudioSourceVoice_GetStreamPosition
+    s.push_back({XDK_XAudioSourceSlot_GetStreamPosition, SYM(XAudioSourceVoice_GetStreamPosition)});
+#endif
+#ifdef SUB_XAudioSourceVoice_SetPitch
+    s.push_back({XDK_XAudioSourceSlot_SetPitch, SYM(XAudioSourceVoice_SetPitch)});
+#endif
+    return s;
+}
+
+// a build without the source part's place keeps plain handles
+void ShapeVoice(uint32_t h) {
+    XDK_VALUE kSourcePart = XDK_XAudio_VoiceSourcePart;
+    if (kSourcePart == xdk::kUnknown) return;
+    static const uint32_t voice_vtable = MakeVtable(VoiceSlots());
+    static const uint32_t source_vtable = MakeVtable(SourceSlots());
+    W32(h, voice_vtable);
+    W32(h + kSourcePart, h + kSourcePartAt);
+    W32(h + kSourcePartAt, source_vtable);
+}
+
 uint32_t NewHandle() {
     uint32_t h = mem::AllocSystem(kHandleBytes);
-    if (h) std::memset(HostPtr(h), 0, kHandleBytes);
+    if (!h) return 0;
+    std::memset(HostPtr(h), 0, kHandleBytes);
+    ShapeVoice(h);
     return h;
 }
 
 void Remove(uint32_t handle) {
     Voice* v = Find(handle);
     if (!v) return;
+    if (v == g_master) g_master = nullptr;
+    uint32_t h = v->handle;
     for (Voice* o : g_order)
         std::erase_if(o->outputs, [v](const Output& out) { return out.dest == v; });
     g_order.erase(std::remove(g_order.begin(), g_order.end(), v), g_order.end());
-    g_voices.erase(handle);
-    mem::FreeSystem(handle);
+    g_voices.erase(h);
+    mem::FreeSystem(h);
 }
 
 template <typename F>
@@ -578,6 +759,68 @@ uint64_t WithVoice(uint32_t handle, F f) {
     std::lock_guard lock(g_lock);
     Voice* v = Find(handle);
     return v ? f(*v) : kInvalidArg;
+}
+
+// (voice, effect, state): 0 bypasses it
+uint64_t SetEffectState(const kernel::Args& a) {
+    uint32_t index = a[1];
+    uint32_t state = a[2];
+    return WithVoice(a[0], [&](Voice& v) {
+        if (v.reverb && v.reverb->index == index) v.reverb->enabled = state != 0;
+        if (v.effect && v.effect->index == index) v.effect->enabled = state != 0;
+        return kOk;
+    });
+}
+
+void SetEffectStateMethod(PPCContext& ctx, uint8_t*) { ctx.r[3] = SetEffectState(kernel::Args{ctx}); }
+
+// (voice, 8 bytes out): {u8 type, u8 channels, u16 0, u32 rate}
+void GetFormatMethod(PPCContext& ctx, uint8_t*) {
+    uint32_t out = uint32_t(ctx.r[4]);
+    ctx.r[3] = WithVoice(uint32_t(ctx.r[3]), [&](Voice& v) {
+        W8(out, v.type);
+        W8(out + 1, uint8_t(v.channels));
+        W16(out + 2, 0);
+        W32(out + 4, v.rate);
+        return kOk;
+    });
+}
+
+// (source part, {buffer, bytes, loops, loop start, loop end, ...}, flags)
+void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
+    uint32_t p = uint32_t(ctx.r[4]);
+    uint32_t flags = uint32_t(ctx.r[5]);
+    ctx.r[3] = WithVoice(uint32_t(ctx.r[3]), [&](Voice& v) {
+        Packet k;
+        k.buffer = Virtual(R32(p + kPacketBuffer));
+        k.bytes = R32(p + kPacketBytes);
+        k.loops = R32(p + kPacketLoops);
+        if (k.loops > kMaxLoops) k.loops = kLoopForever;
+        k.loop_start = R32(p + kPacketLoopStart);
+        k.loop_end = R32(p + kBufferLoopEnd);
+        k.play_begin = R32(p + kBufferPlayBegin);
+        k.play_end = R32(p + kBufferPlayEnd);
+        k.context = R32(p + kBufferPacketContext);
+        if (!k.buffer || !k.bytes) return kInvalidArg;
+        if (v.packets.empty()) v.frame = k.play_begin;
+        v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
+        return kOk;
+    });
+}
+
+// (voice, flags): one already playing stays as it is, a last packet stays last; a title without the deferred start call
+// starts at once
+uint64_t Start(uint32_t handle, uint32_t flags) {
+#ifndef SUB_XAudioStartDeferredVoices
+    flags &= ~kStartDeferred;
+#endif
+    return WithVoice(handle, [&](Voice& v) {
+        if (v.started) return kOk;
+        v.pending = (flags & kStartDeferred) != 0;
+        v.started = !v.pending;
+        return kOk;
+    });
 }
 
 }  // namespace
@@ -596,6 +839,35 @@ HLE_FUNC(XAudioInitialize) {
 HLE_FUNC(XAudioShutDown) {
     std::lock_guard lock(g_lock);
     if (g_engine_refs) g_engine_refs--;
+    return kOk;
+}
+#endif
+
+#ifdef SUB_XAudioGetMasteringVoice
+// (voice out): a guest object for its methods, what reaches it is the master mix
+HLE_FUNC(XAudioGetMasteringVoice) {
+    std::lock_guard lock(g_lock);
+    if (!g_engine_refs) return kFail;
+    if (!g_master) {
+        auto v = std::make_unique<Voice>();
+        v->channels = kMasterChannels;
+        v->handle = NewHandle();
+        if (!v->handle) return kFail;
+        g_master = v.get();
+        g_voices[v->handle] = std::move(v);
+    }
+    W32(a[0], g_master->handle);
+    return kOk;
+}
+#endif
+
+#ifdef SUB_XAudioStartDeferredVoices
+HLE_FUNC(XAudioStartDeferredVoices) {
+    std::lock_guard lock(g_lock);
+    for (Voice* v : g_order) {
+        v->started = v->started || v->pending;
+        v->pending = false;
+    }
     return kOk;
 }
 #endif
@@ -647,22 +919,13 @@ HLE_FUNC(XAudioCreateSourceVoice) {
     uint32_t init = a[0];
     auto v = std::make_unique<Voice>();
     v->source = true;
-    v->type = R8(init + kSourceType);
-    if (v->type == kTypePcm || v->type == kTypePcm8 || v->type == kTypeFloat) {
-        v->channels = R8(init + kPcmChannels);
-        v->rate = R32(init + kPcmRate);
-    } else if (v->type == kTypeXma) {
-        v->channels = XmaChannels(init);
-        v->rate = R32(init + kXmaStream);
-        if (!v->channels || v->channels > kMaxChannels) return kInvalidArg;
-        v->xma = std::make_unique<audio::XmaDecoder>(v->rate, v->channels);
-    } else {
-        LOGE("xaudio: source voice type %u not understood", v->type);
-        return kInvalidArg;
-    }
-    if (!v->channels || v->channels > kMaxChannels || !v->rate) return kInvalidArg;
+    if (uint32_t hr = ReadFormat(*v, init)) return hr;
     v->outputs = DefaultOutputs(v->channels);
     ReadEffects(ctx, *v, R32(init + kSourceEffects));
+    if (kSourceDoneCallback != xdk::kUnknown && kSourceDoneContext != xdk::kUnknown) {
+        v->done_callback = R32(init + kSourceDoneCallback);
+        v->done_context = R32(init + kSourceDoneContext);
+    }
     std::lock_guard lock(g_lock);
     uint32_t h = NewHandle();
     if (!h) return kFail;
@@ -674,14 +937,12 @@ HLE_FUNC(XAudioCreateSourceVoice) {
 }
 #endif
 
-#ifdef SUB_XAudioCreateSubmixVoice
-// (init, voice out)
-HLE_FUNC(XAudioCreateSubmixVoice) {
-    uint32_t init = a[0];
+#if defined(SUB_XAudioCreateSubmixVoice) || defined(SUB_XAudioCreateSubmixVoiceInner)
+static uint32_t CreateSubmixVoice(PPCContext& ctx, uint32_t init, uint32_t voice_out) {
     auto v = std::make_unique<Voice>();
     v->channels = std::clamp<uint32_t>(R8(init + kSubmixChannels), 1, kMaxChannels);
     v->rate = R32(init + kSubmixRate);
-    if (v->rate != kRate) LOGR("xaudio: submix at %u Hz mixes at %u", v->rate, kRate);
+    if (v->rate && v->rate != kRate) LOGR("xaudio: submix at %u Hz mixes at %u", v->rate, kRate);
     v->mix.assign(size_t(kFrame) * v->channels, 0.0f);
     if (uint32_t effect = R8(init + kSubmixEffectChannels)) v->effect_channels = effect;
     ReadEffects(ctx, *v, R32(init + kSubmixEffects));
@@ -693,17 +954,39 @@ HLE_FUNC(XAudioCreateSubmixVoice) {
     v->handle = h;
     g_order.push_back(v.get());
     g_voices[h] = std::move(v);
-    W32(a[1], h);
+    W32(voice_out, h);
     return kOk;
 }
 #endif
 
+#ifdef SUB_XAudioCreateSubmixVoice
+// (init, voice out)
+HLE_FUNC(XAudioCreateSubmixVoice) { return CreateSubmixVoice(ctx, a[0], a[1]); }
+#endif
+
+#ifdef SUB_XAudioCreateSubmixVoiceInner
+// (init, 0, voice out): the function XAudioCreateSubmixVoice wraps in its lock, called by titles that inline the wrapper
+HLE_FUNC(XAudioCreateSubmixVoiceInner) { return CreateSubmixVoice(ctx, a[0], a[2]); }
+#endif
+
+#ifdef SUB_XAudioVoice_AddRef
+HLE_FUNC(XAudioVoice_AddRef) {
+    std::lock_guard lock(g_lock);
+    Voice* v = Find(a[0]);
+    return v ? ++v->refs : 0;
+}
+#endif
+
 #ifdef SUB_XAudioVoice_Release
+// the count left; the voice goes at 0
 HLE_FUNC(XAudioVoice_Release) {
     std::shared_ptr<GuestEffect> effect;
     {
         std::lock_guard lock(g_lock);
-        if (Voice* v = Find(a[0])) effect = v->effect;
+        Voice* v = Find(a[0]);
+        if (!v) return 0;
+        if (--v->refs) return v->refs;
+        effect = v->effect;
         Remove(a[0]);
     }
     if (effect) ReleaseEffect(ctx, *effect);
@@ -712,16 +995,7 @@ HLE_FUNC(XAudioVoice_Release) {
 #endif
 
 #ifdef SUB_XAudioVoice_SetEffectState
-// (voice, effect, state): 0 bypasses it
-HLE_FUNC(XAudioVoice_SetEffectState) {
-    uint32_t index = a[1];
-    uint32_t state = a[2];
-    return WithVoice(a[0], [&](Voice& v) {
-        if (v.reverb && v.reverb->index == index) v.reverb->enabled = state != 0;
-        if (v.effect && v.effect->index == index) v.effect->enabled = state != 0;
-        return kOk;
-    });
-}
+HLE_FUNC(XAudioVoice_SetEffectState) { return SetEffectState(a); }
 #endif
 
 #ifdef SUB_XAudioVoice_SetEffectParam
@@ -775,12 +1049,13 @@ HLE_FUNC(XAudioVoice_SetVoiceOutputVolume) {
 #endif
 
 #ifdef SUB_XAudioVoice_GetVoiceState
-// (voice, u8 state out)
+// (voice, u8 state out): a started voice that ran dry still plays, as the console's waits for more packets
 HLE_FUNC(XAudioVoice_GetVoiceState) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
-        bool running = v.started && !v.packets.empty();
-        W8(out, running ? kStatePlaying | kStateStarted : 0);
+        uint8_t state = v.pending ? kStateStarted : 0;
+        if (v.started) state = kStatePlaying | kStateStarted;
+        W8(out, state);
         return kOk;
     });
 }
@@ -814,15 +1089,28 @@ HLE_FUNC(XAudioVoice_SetVolume) {
 HLE_FUNC(XAudioVoice_Stop) {
     return WithVoice(a[0], [](Voice& v) {
         v.started = false;
+        v.pending = false;
+        v.ending = false;
         return kOk;
     });
 }
 #endif
 
 #ifdef SUB_XAudioSourceVoice_Start
-HLE_FUNC(XAudioSourceVoice_Start) {
+// (voice, flags)
+HLE_FUNC(XAudioSourceVoice_Start) { return Start(a[0], a[1]); }
+#endif
+
+#ifdef SUB_XAudioSourceVoice_StartInner
+// (voice, flags): the function Start wraps in its lock, called by titles that inline the wrapper
+HLE_FUNC(XAudioSourceVoice_StartInner) { return Start(a[0], a[1]); }
+#endif
+
+#ifdef SUB_XAudioSourceVoice_Discontinuity
+// no more packets follow: the voice stops when the queued ones are played; an empty queue leaves it as it is
+HLE_FUNC(XAudioSourceVoice_Discontinuity) {
     return WithVoice(a[0], [](Voice& v) {
-        v.started = true;
+        if (!v.packets.empty()) v.ending = true;
         return kOk;
     });
 }
@@ -832,32 +1120,58 @@ HLE_FUNC(XAudioSourceVoice_Start) {
 // (voice, packet, flags)
 HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
     uint32_t p = a[1];
+    uint32_t flags = a[2];
     return WithVoice(a[0], [&](Voice& v) {
         Packet k;
         k.buffer = Virtual(R32(p + kPacketBuffer));
         k.bytes = R32(p + kPacketBytes);
         k.loops = R32(p + kPacketLoops);
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
-        uint32_t align = v.type == kTypeXma ? 1 : BlockAlign(v);
-        k.loop_start = R32(p + kPacketLoopStart) / align;
-        uint32_t length = R32(p + kPacketLoopLength) / align;
-        k.loop_end = length ? k.loop_start + length : 0;
+        // XMA loops its whole buffer here, this call's region units for it untraced
+        if (v.type != kTypeXma) {
+            k.loop_start = R32(p + kPacketLoopStart) / BlockAlign(v);
+            uint32_t length = R32(p + kPacketLoopLength) / BlockAlign(v);
+            k.loop_end = length ? k.loop_start + length : 0;
+        }
+        if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
+        return kOk;
+    });
+}
+#endif
+
+#ifdef SUB_XAudioSourceVoice_SetFormat
+// (voice, format, output, 0): the init's first fields again, for a voice made before its sound was known; its output
+// is the default one when null
+HLE_FUNC(XAudioSourceVoice_SetFormat) {
+    uint32_t format = a[1];
+    uint32_t output = a[2];
+    return WithVoice(a[0], [&](Voice& v) {
+        if (uint32_t hr = ReadFormat(v, format)) return hr;
+        v.frame = 0;
+        v.xma_packet = 0;
+        v.pcm.clear();
+        v.outputs = output ? ReadOutputs(output) : DefaultOutputs(v.channels);
         return kOk;
     });
 }
 #endif
 
 #ifdef SUB_XAudioSourceVoice_FlushPackets
+// each packet's callback runs in the caller, as the console's does
 HLE_FUNC(XAudioSourceVoice_FlushPackets) {
-    return WithVoice(a[0], [](Voice& v) {
-        v.packets.clear();
+    std::vector<Done> done;
+    uint64_t hr = WithVoice(a[0], [&](Voice& v) {
+        DropPackets(v, kAborted, done);
         v.frame = 0;
         v.xma_packet = 0;
         v.pcm.clear();
         return kOk;
     });
+    RunDone(ctx, done);
+    return hr;
 }
 #endif
 

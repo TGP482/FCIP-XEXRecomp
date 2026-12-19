@@ -61,17 +61,20 @@ bool RayTracing() { return g_ray_tracing; }
 
 std::string VariantHlsl(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
                         ShaderInfo& info, const wchar_t*& profile, ShaderTarget target) {
+    // the title's depth is stored as it writes it, far at 0
+    ShaderOptions title = opt;
+    title.title_depth = true;
     // Direct3D 11's: shader model 5 through FXC
     if (target == ShaderTarget::Dxbc) {
         profile = stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
-        return TranslateShader(stage, code, dwords, opt, info, ShaderTarget::Dxbc);
+        return TranslateShader(stage, code, dwords, title, info, ShaderTarget::Dxbc);
     }
     // Vulkan's: SPIR-V through DXC
     if (target == ShaderTarget::Spirv) {
         profile = stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
-        return TranslateShader(stage, code, dwords, opt, info, ShaderTarget::Spirv);
+        return TranslateShader(stage, code, dwords, title, info, ShaderTarget::Spirv);
     }
-    std::string hlsl = TranslateShader(stage, code, dwords, opt, info);
+    std::string hlsl = TranslateShader(stage, code, dwords, title, info);
     bool rays = stage == ShaderStage::Pixel && opt.tex_flags[fcip::kShadowOut] == fcip::kShadowTraced;
     profile = L"vs_6_0";
     if (stage == ShaderStage::Pixel) profile = rays ? L"ps_6_5" : L"ps_6_0";
@@ -2224,15 +2227,53 @@ struct ListedPipeline {
 };
 static_assert(sizeof(ListedPipeline) == 16 + 2 * sizeof(ShaderOptions) + sizeof(PipelineKey), "written as bytes");
 
-constexpr uint32_t kPipelineListHeader[2] = {0x314C5058, sizeof(ListedPipeline)};
+constexpr uint32_t kPipelineListMagic = 0x314C5058;
+constexpr uint32_t kPipelineListHeader[2] = {kPipelineListMagic, sizeof(ListedPipeline)};
 
-// header then whole entries, a cut off one dropped
+// options as the shipped list recorded them, before deep, title_depth and barycentrics
+struct RecordedOptions {
+    uint8_t to_flat[82];  // export_map up to flat, laid out as ShaderOptions lays them
+    bool motion;
+    bool sampler_heap;
+};
+static_assert(offsetof(ShaderOptions, deep) == sizeof(RecordedOptions::to_flat), "recorded prefix");
+
+struct RecordedPipeline {
+    uint64_t vs_shader;
+    uint64_t ps_shader;
+    RecordedOptions vs_opt;
+    RecordedOptions ps_opt;
+    PipelineKey key;
+};
+
+ShaderOptions FromRecorded(const RecordedOptions& r) {
+    ShaderOptions o;
+    std::memcpy(&o, r.to_flat, sizeof(r.to_flat));
+    o.motion = r.motion;
+    o.sampler_heap = r.sampler_heap;
+    return o;
+}
+
+// header then whole entries, a cut off one dropped; entries recorded with the older options are brought over
 std::vector<ListedPipeline> ParsePipelineList(const char* bytes, size_t size) {
     std::vector<ListedPipeline> entries;
     constexpr size_t kHeader = sizeof(kPipelineListHeader);
-    if (!bytes || size < kHeader || std::memcmp(bytes, kPipelineListHeader, kHeader) != 0) return entries;
-    entries.resize((size - kHeader) / sizeof(ListedPipeline));
-    std::memcpy(entries.data(), bytes + kHeader, entries.size() * sizeof(ListedPipeline));
+    uint32_t header[2] = {};
+    if (!bytes || size < kHeader) return entries;
+    std::memcpy(header, bytes, kHeader);
+    if (header[0] != kPipelineListMagic) return entries;
+    if (header[1] == sizeof(ListedPipeline)) {
+        entries.resize((size - kHeader) / sizeof(ListedPipeline));
+        std::memcpy(entries.data(), bytes + kHeader, entries.size() * sizeof(ListedPipeline));
+        return entries;
+    }
+    if (header[1] != sizeof(RecordedPipeline)) return entries;
+    entries.resize((size - kHeader) / sizeof(RecordedPipeline));
+    for (size_t i = 0; i < entries.size(); i++) {
+        RecordedPipeline r;
+        std::memcpy(&r, bytes + kHeader + i * sizeof(RecordedPipeline), sizeof(r));
+        entries[i] = {r.vs_shader, r.ps_shader, FromRecorded(r.vs_opt), FromRecorded(r.ps_opt), r.key};
+    }
     return entries;
 }
 
