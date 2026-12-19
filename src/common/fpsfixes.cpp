@@ -132,17 +132,21 @@ void LeastMove(PPCContext& ctx, uint8_t*) {
 // Climbing past a ladder's top lets go of it, and the ladder's script runs every frame the player still overlaps it,
 // grabbing it again when the stick pushes on from the ledge side. At 30 fps the first step after letting go took the
 // player out of the overlap, so the script stayed quiet until the player had landed away from the ladder; at high frame
-// rates the overlap lasted many frames and the script grabbed again, so the player got stuck at the top. Grabs are now
-// skipped from letting go at the top until the script has gone a console frame without asking.
+// rates the overlap lasted many frames and the script grabbed again, so the player got stuck at the top. Grabs of that
+// ladder are now skipped from letting go at the top until its script has gone a console frame without asking. Another
+// ladder above it still takes the player on, as stacked ladders do at 30 fps.
 
 constexpr int kExitPlayer = kEditor ? 30 : 29;
+constexpr uint32_t kPlayerLadder = 0xB04;  // CPlayer: the ladder id it is on
 
 static uint32_t g_exit_player = 0;
+static uint32_t g_exit_ladder = 0;
 static double g_hold_until = 0.0;
 
 // the top exit's let go, kExitPlayer the player
 void LadderTopExit(PPCContext& ctx, uint8_t*) {
     g_exit_player = uint32_t(ctx.r[kExitPlayer]);
+    g_exit_ladder = R32(g_exit_player + kPlayerLadder);
     g_hold_until = g_game_seconds + fcip::kConsoleFrame;
 }
 
@@ -151,7 +155,8 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Player_SetLadder));
 // (player, on, ladder id, ...)
 PPC_FUNC(GUEST(Player_SetLadder)) {
     bool grab = (ctx.r[4] & 0xFF) != 0;
-    bool held = uint32_t(ctx.r[3]) == g_exit_player && g_game_seconds < g_hold_until;
+    bool same = uint32_t(ctx.r[3]) == g_exit_player && uint32_t(ctx.r[5]) == g_exit_ladder;
+    bool held = same && g_game_seconds < g_hold_until;
     if (grab && held) {
         g_hold_until = g_game_seconds + fcip::kConsoleFrame;
         return;
