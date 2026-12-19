@@ -235,6 +235,12 @@ Clock_Ms = 0x823C4828
 Timer_Now = 0x823177E8
 Timer_Update = 0x823175F0
 
+# CryPhysics: the physical world's step, (world, f1 frame time)
+PhysicalWorld_TimeStep = 0x825139C8
+
+# CryPhysics: a rigid body's step start, (entity, f1 step)
+RigidEntity_StartStep = 0x825455C0
+
 # Direct3D device fields the SDK does not know yet
 [layout]
 Device_Predication = 0x32A0  # SetPredication 8273D1E8's select, tile i is 3 << 2i
@@ -501,11 +507,10 @@ at = 0x8226F84C
 call = "WaterBobRoll"
 regs = ["f28", "f30"]
 
-[[hook]]  # f9 = Dampv and f10 = Dampvs, a boat's forward and sideways drag share per physics step, f29 the step
-at = 0x821E69CC
-call = "BoatDrag"
-regs = ["f9", "f10", "f29"]
-after = true
+[[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
+at = 0x82514404
+call = "IndependentStep"
+regs = ["f26", "f21"]
 
 # instruction hooks, defined in src/common/screen_quads.cpp
 [[hook]]  # the full screen quad's draw (EDRAM restore, fades): r6 its vertices, r23 set when it copies a texture

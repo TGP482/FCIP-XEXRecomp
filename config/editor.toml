@@ -167,6 +167,12 @@ Clock_Ms = 0x824EF878
 Timer_Now = 0x823AF380
 Timer_Update = 0x823AF3C0
 
+# CryPhysics: the physical world's step, (world, f1 frame time)
+PhysicalWorld_TimeStep = 0x823339A0
+
+# CryPhysics: a rigid body's step start, (entity, f1 step)
+RigidEntity_StartStep = 0x82450920
+
 # CryEditor: the Add Object tool's update and a map's save thread (src/editor/tools.cpp)
 AddTool_Update = 0x820D6C38
 UserMaps_SaveThread = 0x8211FB70
@@ -377,11 +383,10 @@ at = 0x82174DF8
 call = "WaterBobRoll"
 regs = ["f26", "f31"]
 
-[[hook]]  # f9 = Dampv and f10 = Dampvs, a boat's forward and sideways drag share per physics step, f29 the step
-at = 0x8217E578
-call = "BoatDrag"
-regs = ["f9", "f10", "f29"]
-after = true
+[[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
+at = 0x823344C8
+call = "IndependentStep"
+regs = ["f26", "f21"]
 
 # instruction hooks, defined in src/common/screen_quads.cpp
 [[hook]]  # the full screen quad's draw: r6 its vertices, r29 set when it copies a texture, r22 a second one
