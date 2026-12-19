@@ -241,6 +241,16 @@ PhysicalWorld_TimeStep = 0x825139C8
 # CryPhysics: a rigid body's step start, (entity, f1 step)
 RigidEntity_StartStep = 0x825455C0
 
+# CryAISystem: the AI system's update, once a frame
+AISystem_Update = 0x822A79B0
+
+# CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
+AIPlayer_Update = 0x8228FD98
+
+# CryPhysics: a living entity's step start and step, (entity, f1 step)
+LivingEntity_StartStep = 0x8254FB38
+LivingEntity_Step = 0x82553710
+
 # Direct3D device fields the SDK does not know yet
 [layout]
 Device_Predication = 0x32A0  # SetPredication 8273D1E8's select, tile i is 3 << 2i
@@ -511,6 +521,21 @@ regs = ["f28", "f30"]
 at = 0x82514404
 call = "IndependentStep"
 regs = ["f26", "f21"]
+
+[[hook]]  # r7 = whether entity scripts update, r31 the entity, before its OnUpdate
+at = 0x820B42B0
+call = "AiScriptUpdate"
+regs = ["r7", "r31"]
+
+[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
+at = 0x820B42C8
+call = "AiScriptTime"
+regs = ["f1", "r31"]
+
+[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
+at = 0x820B42E0
+call = "AiScriptTime"
+regs = ["f1", "r31"]
 
 # instruction hooks, defined in src/common/screen_quads.cpp
 [[hook]]  # the full screen quad's draw (EDRAM restore, fades): r6 its vertices, r23 set when it copies a texture

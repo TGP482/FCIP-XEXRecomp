@@ -173,6 +173,16 @@ PhysicalWorld_TimeStep = 0x823339A0
 # CryPhysics: a rigid body's step start, (entity, f1 step)
 RigidEntity_StartStep = 0x82450920
 
+# CryAISystem: the AI system's update, once a frame
+AISystem_Update = 0x821C8A88
+
+# CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
+AIPlayer_Update = 0x8225E0E0
+
+# CryPhysics: a living entity's step start and step, (entity, f1 step)
+LivingEntity_StartStep = 0x8244B5C0
+LivingEntity_Step = 0x8244E6A8
+
 # CryEditor: the Add Object tool's update and a map's save thread (src/editor/tools.cpp)
 AddTool_Update = 0x820D6C38
 UserMaps_SaveThread = 0x8211FB70
@@ -387,6 +397,21 @@ regs = ["f26", "f31"]
 at = 0x823344C8
 call = "IndependentStep"
 regs = ["f26", "f21"]
+
+[[hook]]  # r7 = whether entity scripts update, r31 the entity, before its OnUpdate
+at = 0x8212945C
+call = "AiScriptUpdate"
+regs = ["r7", "r31"]
+
+[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
+at = 0x82129474
+call = "AiScriptTime"
+regs = ["f1", "r31"]
+
+[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
+at = 0x8212948C
+call = "AiScriptTime"
+regs = ["f1", "r31"]
 
 # instruction hooks, defined in src/common/screen_quads.cpp
 [[hook]]  # the full screen quad's draw: r6 its vertices, r29 set when it copies a texture, r22 a second one

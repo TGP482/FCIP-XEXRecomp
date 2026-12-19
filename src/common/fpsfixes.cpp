@@ -30,6 +30,8 @@ constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double second
 static float g_frame_ms = 0.0f;  // this frame's whole milliseconds for the menus and the UI
 static double g_game_seconds = 0.0;  // the frame times added up
 static uint64_t g_frames = 0;  // frames the timer has stepped
+static double g_ai_carry = 0.0;  // time toward the next AI tick
+static double g_ai_tick = 0.0;  // this frame's AI tick, the time since the last, 0 between ticks
 
 static double GuestDouble(uint32_t va) {
     uint64_t raw = R64(va);
@@ -63,6 +65,9 @@ PPC_FUNC(GUEST(Timer_Update)) {
     double whole = std::floor(ms);
     carry = ms - whole;
     g_frame_ms = float(whole);
+    g_ai_carry += fcip::FrameTime();
+    g_ai_tick = std::floor(g_ai_carry / fcip::kConsoleFrame) * fcip::kConsoleFrame;
+    g_ai_carry -= g_ai_tick;
 }
 
 // the frame time in milliseconds just before the menus and the UI truncate it
@@ -468,6 +473,74 @@ static void ShowTicked(uint32_t world, float since) {
     });
 }
 
+// AI characters' living entities step on the AI's ticks (AI ticks below), shown blended from their last two ticks
+
+constexpr uint32_t kWorldLiving = 0x1D0;
+constexpr uint64_t kAiBodyFrames = 2;  // frames a body stays listed after its CPlayer last updated
+
+struct AiBody {
+    Pose from;
+    Pose to;
+    Pose truth;
+    Pose shown;
+    uint64_t seen = 0;
+    bool placed = false;
+};
+
+static std::unordered_map<uint32_t, AiBody> g_ai_bodies;  // by living entity
+static bool g_ai_ticked = false;  // the last frame was an AI tick
+
+static Pose ReadEntityPose(uint32_t entity) { return ReadPose(entity + kEntityPosition, entity + kEntityRotation); }
+static void WriteEntityPose(uint32_t entity, const Pose& pose) {
+    WritePose(entity + kEntityPosition, entity + kEntityRotation, pose);
+}
+
+// the AI bodies in the world's living list, which only ever holds live entities
+template <class Visit>
+static void ForAiBodies(uint32_t world, Visit visit) {
+    uint32_t entity = R32(world + kWorldLiving);
+    for (uint32_t n = 0; entity && n < kMaxBodies; n++) {
+        auto found = g_ai_bodies.find(entity);
+        if (found != g_ai_bodies.end()) visit(entity, found->second);
+        entity = R32(entity + kEntityNext);
+    }
+}
+
+// true positions and orientations back where the blended ones are still shown; the game may set either itself
+static void RestoreAiBodies(uint32_t world) {
+    std::erase_if(g_ai_bodies, [](const auto& entry) { return g_frames - entry.second.seen > kAiBodyFrames; });
+    ForAiBodies(world, [](uint32_t entity, AiBody& body) {
+        Pose now = ReadEntityPose(entity);
+        if (body.placed) {
+            if (std::memcmp(now.position, body.shown.position, sizeof(now.position)) == 0) {
+                std::memcpy(now.position, body.truth.position, sizeof(now.position));
+            }
+            if (std::memcmp(now.rotation, body.shown.rotation, sizeof(now.rotation)) == 0) {
+                std::memcpy(now.rotation, body.truth.rotation, sizeof(now.rotation));
+            }
+            WriteEntityPose(entity, now);
+        }
+        if (!body.placed) body.from = body.to = now;
+        if (g_ai_ticked) {
+            body.from = body.to;
+            body.to = now;
+        }
+        body.truth = now;
+        body.placed = true;
+    });
+}
+
+// a tick frame shows the pose from before its step, which the next frames blend on from
+static void ShowAiBodies(uint32_t world, bool ticked) {
+    float t = ticked ? 1.0f : std::clamp(float(g_ai_carry / fcip::kConsoleFrame), 0.0f, 1.0f);
+    ForAiBodies(world, [ticked, t](uint32_t entity, AiBody& body) {
+        if (ticked) body.truth = ReadEntityPose(entity);
+        body.shown = Blend(body.from, body.to, t);
+        WriteEntityPose(entity, body.shown);
+    });
+    g_ai_ticked = ticked;
+}
+
 // f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 void IndependentStep(PPCContext& ctx, uint8_t*) { ctx.f[26] = ctx.f[21]; }
 
@@ -484,6 +557,7 @@ PPC_EXTERN_FUNC(GUEST_ORIG(PhysicalWorld_TimeStep));
 PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     uint32_t world = uint32_t(ctx.r[3]);
     RestoreTicked(world);
+    RestoreAiBodies(world);
     WF(world + kWorldGranularity, kTick);
     std::unordered_map<uint32_t, Sample> before;
     ForTickedEntities(world, [&before](uint32_t entity) {
@@ -492,6 +566,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     uint32_t ticks = R32(world + kWorldTicks);
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
     uint32_t stepped = R32(world + kWorldTicks) - ticks;
+    ShowAiBodies(world, g_ai_tick > 0.0);
     if (stepped > 1) {
         g_ticked.clear();  // below 30 fps the last tick shows as is
         return;
@@ -501,4 +576,83 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     // the carry runs from minus half a tick to half a tick after each tick
     float since = std::clamp(GF(world + kWorldCarry) / kTick + 0.5f, 0.0f, 1.0f) * kTick;
     ShowTicked(world, since);
+}
+
+// AI ticks
+
+// The AI system fully updates a quarter of its AI objects each call, and the AI characters' updates and scripts count
+// their calls, all tuned to the console's 30 fps frames. At high frame rates the AI saw too little change between its
+// updates, got stuck walking in place and restarted animations. The AI system, and every AI character's CPlayer
+// update, script update and living entity step, now run on 30 fps ticks, each seeing the time since the last. AI
+// characters are the players whose update (vtable +0x20) is the AI one; the local player still updates every frame.
+
+constexpr uint32_t kEntityPhysics = 0x250;  // CEntity
+constexpr uint32_t kEntityContainer = 0x254;
+constexpr uint32_t kEntityAiObject = 0x2F8;
+constexpr uint32_t kPlayerEntity = 0x04;  // CPlayer
+constexpr uint32_t kPlayerUpdate = 0x20;  // its vtable's update
+
+static void WriteGuestDouble(uint32_t va, double value) {
+    uint64_t raw;
+    std::memcpy(&raw, &value, 8);
+    W64(va, raw);
+}
+
+static bool AiCharacterEntity(uint32_t entity) {
+    uint32_t container = R32(entity + kEntityContainer);
+    return container && R32(R32(container) + kPlayerUpdate) == SYM_AIPlayer_Update;
+}
+
+// runs the guest call with the timer's frame time reading the time since the last tick
+template <class Call>
+static void OnAiTick(Call call) {
+    double frame = fcip::FrameTime();
+    WriteGuestDouble(SYM_Timer + kTimerFrame, g_ai_tick);
+    call();
+    WriteGuestDouble(SYM_Timer + kTimerFrame, frame);
+}
+
+// r7 = whether entity scripts update, r31 the entity: an AI character's OnUpdate waits for a tick
+void AiScriptUpdate(PPCContext& ctx, uint8_t*) {
+    if (g_ai_tick == 0.0 && AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.r[7] = 0;
+}
+
+// f1 = the frame time just read for OnUpdate, r31 the entity
+void AiScriptTime(PPCContext& ctx, uint8_t*) {
+    if (AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.f[1] = g_ai_tick;
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(AISystem_Update));
+
+PPC_FUNC(GUEST(AISystem_Update)) {
+    if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(AISystem_Update)(ctx, base); });
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(AIPlayer_Update));
+
+// (player) once a frame; also lists the character's living entity to step on the ticks
+PPC_FUNC(GUEST(AIPlayer_Update)) {
+    uint32_t player = uint32_t(ctx.r[3]);
+    uint32_t physics = R32(R32(player + kPlayerEntity) + kEntityPhysics);
+    if (physics) g_ai_bodies[physics].seen = g_frames;
+    if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(AIPlayer_Update)(ctx, base); });
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(LivingEntity_StartStep));
+PPC_EXTERN_FUNC(GUEST_ORIG(LivingEntity_Step));
+
+// (entity, f1 step)
+PPC_FUNC(GUEST(LivingEntity_StartStep)) {
+    if (!g_ai_bodies.contains(uint32_t(ctx.r[3]))) return GUEST_ORIG(LivingEntity_StartStep)(ctx, base);
+    if (g_ai_tick == 0.0) return;
+    ctx.f[1] = g_ai_tick;
+    GUEST_ORIG(LivingEntity_StartStep)(ctx, base);
+}
+
+// (entity, f1 step)
+PPC_FUNC(GUEST(LivingEntity_Step)) {
+    if (!g_ai_bodies.contains(uint32_t(ctx.r[3]))) return GUEST_ORIG(LivingEntity_Step)(ctx, base);
+    if (g_ai_tick == 0.0) return;
+    ctx.f[1] = g_ai_tick;
+    GUEST_ORIG(LivingEntity_Step)(ctx, base);
 }
