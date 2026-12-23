@@ -31,6 +31,7 @@
 #include "common/monitor.h"
 #include "common/panel_colors.h"
 #include "common/settings.h"
+#include "common/subtitles.h"
 #include "common/translations.h"
 #include "core/diag.h"
 #include "core/input.h"
@@ -61,6 +62,7 @@ const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "T
 const char* const kAmbientOcclusionNames[] = {"OFF", "SSAO", "GTAO", "RTAO"};
 const char* const kShadowFilterNames[] = {"SHARP (DEFAULT)", "SOFT", "PCSS", "RAY TRACED", "RAY TRACED ULTRA"};
 const char* const kOceanReflectionNames[] = {"XBOX 360 (DEFAULT)", "ORIGINAL XBOX"};
+const char* const kSubtitleLanguageNames[] = {"AUTOMATIC", "GAME DEFAULT", "RUSSIAN"};
 constexpr app::Renderer kRenderers[] = {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan};
 const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
@@ -148,7 +150,7 @@ enum RowId {
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
     kPadHoldAim, kGyroRecenter, kJoinIp, kPlayer1, kPlayer2, kPlayer3, kPlayer4, kMicrophone, kPushToTalk,
-    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer
+    kPauseOnFocusLoss, kLanguage, kSubtitleLanguage, kVibration, kAimAcceleration, kRenderer
 };
 
 constexpr Row kSettingsRows[] = {
@@ -198,6 +200,8 @@ constexpr Row kSettingsRows[] = {
     {Kind::Value, kPauseOnFocusLoss, "PAUSE ON FOCUS LOSS",
      "Pauses the game and its sound while the window is in the background or minimized, never in a network game"},
     {Kind::Value, kLanguage, "LANGUAGE", "The game's language, automatic follows the Windows display language"},
+    {Kind::Value, kSubtitleLanguage, "SUBTITLE LANGUAGE",
+     "Subtitle language, automatic uses Russian subtitles on Russian Windows and the game's own subtitles otherwise"},
     {Kind::Value, kAudioOutput, "AUDIO OUTPUT",
      "Mono, stereo or 5.1 surround, automatic follows the speakers set up in Windows"},
     {Kind::Text, kJoinIp, "ONLINE JOIN IP",
@@ -690,6 +694,9 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             break;
         case kLanguage:
             StepLanguage(s, step, text);
+            break;
+        case kSubtitleLanguage:
+            StepName(Get().subtitle_language, kSubtitleLanguageNames, step, text);
             break;
         case kPushToTalk:
             Flip(s.push_to_talk, step);
@@ -1309,6 +1316,7 @@ void DrawUi(double fps) {
     if (g_capture >= 0) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
     else io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     g_editor_mouse = g_editor_ui && g_editor_ui(fps);
+    subtitles::DrawOverlay();
     if (!g_open) return;
     PollCapture();
     DrawPanel();

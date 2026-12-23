@@ -46,6 +46,7 @@ struct Settings {
     bool aim_acceleration = true;  // the stick's turn speeds up while held at full tilt, as the game
     uint32_t vibration_strength = 100;  // percent of the game's rumble, 10 to 200
     bool skip_intros = false;      // the logo, the branding plate and the intro movie
+    uint32_t subtitle_language = 0;  // kSubtitlesAuto, kSubtitlesGame, kSubtitlesRussian
     gyro::Settings gyro;           // the controller's gyro turns the view, beside the right stick
     bool invincible = false;
     bool noclip = false;  // the noclip key flies the player
@@ -63,6 +64,7 @@ inline bool Motion() { return Temporal() || Get().frame_generation; }
 // ray traced shadows cover what the game's do, Ultra also what it leaves out: vehicles, dropped weapons, bushes
 enum : uint32_t { kFilterSharp, kFilterSoft, kFilterPcss, kFilterRay, kFilterRayUltra };
 enum : uint32_t { kOcean360, kOceanXbox };
+enum : uint32_t { kSubtitlesAuto, kSubtitlesGame, kSubtitlesRussian };
 
 constexpr uint32_t kMaxWorldDistance = 8;  // past it only the shadow distance grows
 

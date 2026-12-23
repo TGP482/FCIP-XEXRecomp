@@ -38,6 +38,7 @@
 #include "backends/imgui_impl_win32.h"
 #include "common/aspect.h"
 #include "common/settings.h"
+#include "common/subtitles.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "d3d/cas_shader.h"
@@ -879,6 +880,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateDevice() || !CreateSwapChain() || !CreateRings()) return false;
     CreateFrames();
     if (!EnsurePass(Pass::Resolve)) return false;
+    fcip::subtitles::InitFonts();
     ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
     scale_ = std::min(app::RenderScale(guest_h_), float(max_size_) / float(std::max(guest_w_, guest_h_)));
     msaa_set_ = app::Get().msaa;
