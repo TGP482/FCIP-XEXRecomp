@@ -17,6 +17,7 @@
 
 #include "audio/xaudio2.h"
 #include "audio/xma_decoder.h"
+#include "common/dualsense.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
 #include "kernel/memory.h"
@@ -130,6 +131,7 @@ struct Packet {
     uint32_t play_begin = 0;  // frames
     uint32_t play_end = 0;
     uint32_t context = 0;
+    fcip::dualsense::Track haptic = fcip::dualsense::Track::None;
 };
 
 // the library's reverb, run as the host's
@@ -179,6 +181,7 @@ struct Voice {
     std::vector<int16_t> pcm;  // XMA decoded, interleaved
     uint32_t xma_packet = 0;   // next XMA packet in the current buffer
     uint32_t xma_budget = 0;   // XMA packets it may still decode this frame
+    fcip::dualsense::Filter haptic_filter;
 };
 
 struct Callback {
@@ -205,6 +208,9 @@ uint32_t g_next_effect = 0x80;
 std::unordered_map<uint8_t, uint32_t> g_effect_create;  // registered id to its Create
 std::mutex g_effect_lock;  // held while effect code runs, never together with g_lock
 std::once_flag g_started;
+#ifdef SUB_Sound_PlayBankEvent
+thread_local fcip::dualsense::Track g_shot_track = fcip::dualsense::Track::None;
+#endif
 
 // the voice itself, or its source methods' object
 Voice* Find(uint32_t handle) {
@@ -391,6 +397,7 @@ bool NextPacket(Voice& v) {
     if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
     v.packets.pop_front();
     v.frame = v.packets.empty() ? 0 : v.packets.front().play_begin;
+    v.haptic_filter = {};
     v.xma_packet = 0;
     v.pcm.clear();
     return !v.packets.empty();
@@ -437,15 +444,27 @@ void ReportXmaStall(const Voice& v) {
 }
 
 // one output frame of the voice into out (channels interleaved), resampled by its rate and pitch
-void RenderSource(Voice& v, float* out) {
+void RenderSource(Voice& v, float* out, fcip::dualsense::Frame* tactile) {
     double step = double(v.rate) / kRate * std::exp2(v.pitch);
     constexpr uint32_t kMaxTurns = 64;  // packets or loops that play nothing
     uint32_t s = 0;
+    uint32_t segment = 0;
+    auto mix_segment = [&](const Packet& packet) {
+        uint32_t first = std::exchange(segment, s);
+        if (first == s || !tactile || packet.haptic == fcip::dualsense::Track::None) return;
+        float audibility = 0.0f;
+        for (const Output& output : v.outputs) {
+            for (const MapEntry& entry : output.map) audibility = std::max(audibility, std::fabs(entry.volume));
+        }
+        float gain = fcip::dualsense::TrackGain(packet.haptic, audibility, v.volume);
+        fcip::dualsense::Mix(*tactile, out, v.channels, packet.haptic, v.haptic_filter, gain, first, s - first);
+    };
     uint32_t turns = 0;
     v.xma_budget = kXmaPacketsPerFrame;
     while (s < kFrame && !v.packets.empty()) {
         uint32_t f = uint32_t(v.frame);
         if (!FrameReady(v, f)) {
+            mix_segment(v.packets.front());
             if (v.type == kTypeXma && !v.xma_budget && f < PacketEnd(v)) {
                 ReportXmaStall(v);
                 break;
@@ -467,6 +486,7 @@ void RenderSource(Voice& v, float* out) {
         v.played += step;
         s++;
     }
+    if (!v.packets.empty()) mix_segment(v.packets.front());
 }
 
 // Mixing
@@ -520,6 +540,10 @@ struct Rendered {
 // a frame of the whole graph into the 5.1 master; effect code runs without g_lock, as it may wait on title locks whose
 // holders call the engine
 void MixFrame(PPCContext& ctx, float* out) {
+    static_assert(kFrame == fcip::dualsense::kFrames);
+    const bool haptics = fcip::dualsense::AudioActive();
+    fcip::dualsense::Frame tactile{};
+    fcip::dualsense::Frame* tactile_out = haptics ? &tactile : nullptr;
     std::vector<Rendered> sources;
     {
         std::lock_guard lock(g_lock);
@@ -530,7 +554,7 @@ void MixFrame(PPCContext& ctx, float* out) {
             }
             if (!v->source || !v->started || v->packets.empty()) continue;
             Rendered r{v->handle, v->channels, v->effect, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)};
-            RenderSource(*v, r.samples.data());
+            RenderSource(*v, r.samples.data(), tactile_out);
             sources.push_back(std::move(r));
         }
     }
@@ -557,6 +581,7 @@ void MixFrame(PPCContext& ctx, float* out) {
     if (g_master)
         for (float& x : master) x *= g_master->volume;
     std::copy(master.begin(), master.end(), out);
+    if (haptics) fcip::dualsense::Submit(tactile);
 }
 
 void RunDone(PPCContext& ctx, const std::vector<Done>& done) {
@@ -1135,6 +1160,16 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
         }
         if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
+#ifdef SUB_Sound_PlayBankEvent
+        k.haptic = g_shot_track;
+#endif
+        if (v.type == kTypeXma) {
+            if (k.haptic == fcip::dualsense::Track::None) {
+                k.haptic = fcip::dualsense::Classify(static_cast<const uint8_t*>(HostPtr(k.buffer)), k.bytes, v.rate,
+                                                     v.channels, k.loops != 0);
+            }
+            if (v.packets.empty()) v.haptic_filter = {};
+        }
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
         return kOk;
@@ -1151,6 +1186,7 @@ HLE_FUNC(XAudioSourceVoice_SetFormat) {
     return WithVoice(a[0], [&](Voice& v) {
         if (uint32_t hr = ReadFormat(v, format)) return hr;
         v.frame = 0;
+        v.haptic_filter = {};
         v.xma_packet = 0;
         v.pcm.clear();
         v.outputs = output ? ReadOutputs(output) : DefaultOutputs(v.channels);
@@ -1166,6 +1202,7 @@ HLE_FUNC(XAudioSourceVoice_FlushPackets) {
     uint64_t hr = WithVoice(a[0], [&](Voice& v) {
         DropPackets(v, kAborted, done);
         v.frame = 0;
+        v.haptic_filter = {};
         v.xma_packet = 0;
         v.pcm.clear();
         return kOk;
@@ -1230,5 +1267,18 @@ HLE_FUNC(XAudioSourceVoice_SetPitch) {
 #endif
 
 }  // namespace xaudio
+
+#ifdef SUB_Sound_PlayBankEvent
+PPC_EXTERN_FUNC(GUEST_ORIG(Sound_PlayBankEvent));
+
+PPC_FUNC(GUEST(Sound_PlayBankEvent)) {
+    const auto parent = xaudio::g_shot_track;
+    if (parent == fcip::dualsense::Track::None) {
+        xaudio::g_shot_track = fcip::dualsense::LocalShot::Sound(R32(uint32_t(ctx.r[3])));
+    }
+    GUEST_ORIG(Sound_PlayBankEvent)(ctx, base);
+    xaudio::g_shot_track = parent;
+}
+#endif
 
 #endif

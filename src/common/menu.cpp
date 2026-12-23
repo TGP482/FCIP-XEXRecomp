@@ -148,7 +148,8 @@ enum RowId {
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
     kPadHoldAim, kGyroRecenter, kJoinIp, kPlayer1, kPlayer2, kPlayer3, kPlayer4, kMicrophone, kPushToTalk,
-    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer
+    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer,
+    kDualSenseHaptics, kDualSenseHapticStrength, kDualSenseTriggers, kDualSenseTriggerStrength
 };
 
 constexpr Row kSettingsRows[] = {
@@ -316,6 +317,14 @@ constexpr Row kControllerRows[] = {
     {Kind::Value, kGyroButtonMode, "GYRO BUTTON MODE", "Whether the gyro button turns the gyro off, on or flips it"},
     {Kind::Value, kGyroRecenter, "RECENTER BUTTON", "A button the game leaves free that levels the view"},
     {Kind::Value, kGyroCalibrate, "CALIBRATE GYRO", "Lay the controller still while its drift is measured"},
+    {Kind::Heading, -1, "DUALSENSE", "Haptic feedback and adaptive triggers for DualSense controllers"},
+    {Kind::Value, kDualSenseHaptics, "DUALSENSE HAPTICS", "Uses DualSense haptic feedback over USB or Bluetooth"},
+    {Kind::Value, kDualSenseHapticStrength, "HAPTIC FEEDBACK STRENGTH",
+     "Scales DualSense haptic feedback from 0% to 200%"},
+    {Kind::Value, kDualSenseTriggers, "ADAPTIVE TRIGGERS",
+     "Adds resistance and recoil pulses to the DualSense triggers for equipped weapons"},
+    {Kind::Value, kDualSenseTriggerStrength, "TRIGGER PULSE STRENGTH",
+     "Scales DualSense trigger recoil pulses from 0% to 200%"},
     {Kind::Defaults, -1, "RESTORE DEFAULTS", "Puts every controller setting back to its default"},
 };
 
@@ -420,6 +429,8 @@ bool* ToggleFlag(int id) {
         case kHdrOutput: return &g.hdr_output;
         case kSmaa: return &g.smaa;
         case kGyroAiming: return &g.gyro.enabled;
+        case kDualSenseHaptics: return &g.dualsense.haptics;
+        case kDualSenseTriggers: return &g.dualsense.triggers;
         case kBlur: return &g.blur;
         case kInvincible: return &g.invincible;
         case kNoclip: return &g.noclip;
@@ -546,6 +557,10 @@ void StepInputRow(int id, int step, char (&text)[64]) {
     } else if (id == kVibration) {
         if (step) g.vibration_strength = uint32_t(StepRange(int(g.vibration_strength), 10, 200, 10, step));
         uint32_t v = g.vibration_strength;
+        std::snprintf(text, sizeof(text), v == 100 ? "%u%% (DEFAULT)" : "%u%%", v);
+    } else if (id == kDualSenseHapticStrength || id == kDualSenseTriggerStrength) {
+        uint32_t& v = id == kDualSenseHapticStrength ? g.dualsense.haptic_strength : g.dualsense.trigger_strength;
+        if (step) v = uint32_t(StepRange(int(v), 0, 200, 10, step));
         std::snprintf(text, sizeof(text), v == 100 ? "%u%% (DEFAULT)" : "%u%%", v);
     }
 }
@@ -817,6 +832,7 @@ void CopyPadSettings(Settings& to, const Settings& from) {
     to.aim_acceleration = from.aim_acceleration;
     to.vibration_strength = from.vibration_strength;
     to.gyro = from.gyro;
+    to.dualsense = from.dualsense;
 }
 
 void RestoreDefaults(int page) {

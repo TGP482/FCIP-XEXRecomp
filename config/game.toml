@@ -71,6 +71,9 @@ XAudioVoice_SetVoiceOutputVolume     = 0x8275C8C0
 XAudioVoice_SetVolume                = 0x8275CCD8
 XAudioVoice_Stop                     = 0x8275CA78
 
+# CrySound / DARE bank event trigger, tagged for local shot haptics (src/xaudio/xaudio.cpp)
+Sound_PlayBankEvent                  = 0x824CAAF0
+
 # CryUI, the menus
 PtrVector_PushBack = 0x8246D508
 UIElement_SetCaption = 0x8216A6E8

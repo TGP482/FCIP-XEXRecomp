@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "common/custom_levels.h"
+#include "common/dualsense.h"
 #include "common/input.h"
 #include "common/menu.h"
 #include "common/settings.h"
@@ -143,7 +144,12 @@ PPC_FUNC(GUEST(Player_SetProperty)) {
     uint32_t player = fcip::LocalPlayer();
     uint32_t before = player ? R32(player + kPlayerHealth) : 0;
     GUEST_ORIG(Player_SetProperty)(ctx, base);
-    if (!player || !fcip::Get().invincible) return;
-    bool lowered = GF(player + kPlayerHealth) < std::bit_cast<float>(before);
-    if (lowered) W32(player + kPlayerHealth, before);
+    if (!player) return;
+    float initial = std::bit_cast<float>(before);
+    if (!(GF(player + kPlayerHealth) < initial)) return;
+    if (fcip::Get().invincible) {
+        W32(player + kPlayerHealth, before);
+        return;
+    }
+    if (initial > 0.0f) fcip::dualsense::TookDamage();
 }
