@@ -160,6 +160,11 @@ void LoadSettings(const void* table) {
     s.gyro.button_mode = std::min(t["gyro_button_mode"].value_or(s.gyro.button_mode), uint32_t(gyro::kToggle));
     uint32_t last_button = uint32_t(std::size(gyro::kButtonNames) - 1);
     s.gyro.recenter_button = std::min(t["gyro_recenter_button"].value_or(s.gyro.recenter_button), last_button);
+    s.dualsense.haptics = t["dualsense_haptics"].value_or(s.dualsense.haptics);
+    s.dualsense.triggers = t["dualsense_triggers"].value_or(s.dualsense.triggers);
+    s.dualsense.haptic_strength = std::min(t["dualsense_haptic_strength"].value_or(s.dualsense.haptic_strength), 200u);
+    s.dualsense.trigger_strength =
+        std::min(t["dualsense_trigger_pulse_strength"].value_or(s.dualsense.trigger_strength), 200u);
     if (diag::kDebug) {
         s.invincible = t["invincibility"].value_or(s.invincible);
         s.noclip = t["noclip"].value_or(s.noclip);
@@ -218,6 +223,10 @@ void SaveSettings(void* table) {
     t.insert_or_assign("gyro_button", int64_t(s.gyro.button));
     t.insert_or_assign("gyro_button_mode", int64_t(s.gyro.button_mode));
     t.insert_or_assign("gyro_recenter_button", int64_t(s.gyro.recenter_button));
+    t.insert_or_assign("dualsense_haptics", s.dualsense.haptics);
+    t.insert_or_assign("dualsense_triggers", s.dualsense.triggers);
+    t.insert_or_assign("dualsense_haptic_strength", int64_t(s.dualsense.haptic_strength));
+    t.insert_or_assign("dualsense_trigger_pulse_strength", int64_t(s.dualsense.trigger_strength));
     t.insert_or_assign("invincibility", s.invincible);
     t.insert_or_assign("noclip", s.noclip);
     t.insert_or_assign("profile", s.profile);

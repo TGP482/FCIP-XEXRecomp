@@ -22,8 +22,8 @@ endif()
 include(${SDK}/cmake/XexRecomp.cmake)
 # src/d3d and src/xaudio replace the SDK's D3D HLE, renderers, shader translator and XAudio HLE
 list(FILTER XEX_RUNTIME_SOURCES EXCLUDE REGEX "/(xdk/d3d9|xdk/xaudio|gpu/d3d1[12]|gpu/vulkan|gpu/shaders)\\.cpp$")
-# gyro aiming reads the controllers through SDL
-set_source_files_properties(src/common/gyro.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+# gyro aiming and DualSense feedback read and drive controllers through SDL
+set_source_files_properties(src/common/gyro.cpp src/common/dualsense.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 # AMD FSR 3, built from the open source AMD FSR SDK in third_party/fidelityfx with the glue in src/d3d/fsr; its
 # shaders go to the FSR folder beside the exe, compiled when first used
 set(FFX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fidelityfx)
@@ -82,6 +82,6 @@ foreach(target FCIP FCIPEditor)
     if(TARGET ${target})
         target_sources(${target} PRIVATE src/common/version.rc)
         add_dependencies(${target} build_info)
-        target_link_libraries(${target} PRIVATE fidelityfx)
+        target_link_libraries(${target} PRIVATE fidelityfx cfgmgr32)
     endif()
 endforeach()

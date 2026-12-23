@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 
+#include "common/dualsense.h"
 #include "common/gyro.h"
 
 namespace app {
@@ -47,6 +48,7 @@ struct Settings {
     uint32_t vibration_strength = 100;  // percent of the game's rumble, 10 to 200
     bool skip_intros = false;      // the logo, the branding plate and the intro movie
     gyro::Settings gyro;           // the controller's gyro turns the view, beside the right stick
+    dualsense::Settings dualsense;  // DualSense haptics and adaptive triggers
     bool invincible = false;
     bool noclip = false;  // the noclip key flies the player
     std::string profile;  // the current profile's name, empty until the first one is made

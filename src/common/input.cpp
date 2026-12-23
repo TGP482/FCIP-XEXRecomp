@@ -17,9 +17,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "app/app.h"
+#include "common/dualsense.h"
 #include "common/gyro.h"
 #include "common/keys.h"
 #include "common/menu.h"
@@ -32,6 +34,8 @@ using fcip::keys::Held;
 namespace K = fcip::keys;
 
 namespace {
+
+constexpr bool kEditor = std::string_view(IMAGE_XEX) == "ige.xex";
 
 // CXEntityProcessingCmd, see CXGame::OnAction and CPlayer::ProcessMovements
 constexpr uint32_t kCmdActions = 0x04;  // bit (id - 1) for ids below 32
@@ -51,14 +55,17 @@ constexpr float kWalkSpeed = 0.4f;  // of a full stick, under the 0.7 RUN thresh
 constexpr uint32_t kSlotBits = 0x01C00000u;
 constexpr uint32_t kReloadUseBit = 1u << (0x15 - 1);
 constexpr uint32_t kZoomBit = 1u << (0x1B - 1);
+constexpr uint32_t kFireBit = 1u << (0x10 - 1);
 constexpr uint32_t kSecondaryFireBit = 1u << (0x12 - 1);
 
 // CPlayer
 constexpr uint32_t kPlayerInventory = 0xC0;  // 16 byte entries [+0x20, +0x24), id +0, slot +8
+constexpr uint32_t kPlayerMountedEntity = 0x2BC;
 constexpr uint32_t kPlayerWeaponObject = 0x2CC;
 constexpr uint32_t kPlayerWeapon = 0x2D8;  // current weapon id
 constexpr uint32_t kPlayerStance = 0x428;  // 1 stands
 constexpr uint32_t kPlayerAutoAim = 0x55C;  // u8, the profile's shooting helper and script SetAutoAimActive
+constexpr uint32_t kPlayerAction = 0x608;
 constexpr uint32_t kPlayerPendingSlot = 0x85C;  // queued slot switch, slot + 1
 constexpr uint32_t kPlayerEvolutions = 0x880;  // active modes +0x68: bit 0 feral run, bit 1 the visions
 constexpr uint32_t kEvolutionsActive = 0x68;
@@ -66,6 +73,10 @@ constexpr uint32_t kPlayerZoom = 0x884;  // zoomed u8 +4, leaving u8 +6
 constexpr uint32_t kZoomOn = 0x04;
 constexpr uint32_t kZoomLeaving = 0x06;
 constexpr uint32_t kPlayerAkimbo = 0x8E0;  // u8, SECONDARY_FIRE fires the second gun
+constexpr uint32_t kPlayerFiringHands = 0x8EC;
+constexpr uint32_t kFiringRightHand = 1u << 1;
+constexpr uint32_t kFiringLeftHand = 1u << 0;
+constexpr uint32_t kPlayerLastShotTime = 0x9EC;
 constexpr uint32_t kPlayerCutscene = 0xBA3;  // set by BeginCutScene, cleared by EndCutScene
 constexpr uint32_t kPlayerBlurLock = 0x994;  // u8 set stops every blur write (script SetBlur sets it too)
 // press trackers read an action: press time float +4 (0 idle), consumed u8 +0xC
@@ -105,6 +116,12 @@ std::atomic<bool> g_reload_only{false};
 std::atomic<bool> g_interact_only{false};
 std::atomic<bool> g_pad_y{false};  // the pad's own Y, before the keys merge in
 std::atomic<bool> g_pad_aim{false};  // the pad's own right stick click
+[[maybe_unused]] std::atomic<uint32_t> g_dualsense_fire_block{0};
+[[maybe_unused]] std::atomic<uint8_t> g_dualsense_held{0};
+[[maybe_unused]] std::atomic<uint32_t> g_dualsense_device{0};
+[[maybe_unused]] std::atomic<uint32_t> g_feedback_pad{0};
+[[maybe_unused]] std::atomic<bool> g_native_rumble{false};
+[[maybe_unused]] std::atomic<bool> g_dualsense_active{false};
 std::atomic<int64_t> g_start_until{0};  // steady clock ns START stays held to
 std::atomic<uint64_t> g_menu_ms{0};  // the last frame the menus took input
 std::atomic<bool> g_title{false};
@@ -383,6 +400,27 @@ bool AkimboKeys(uint32_t player) {
     return K::KbmActive() && !K::PadRecent() && R8(player + kPlayerAkimbo) && R32(player + kPlayerWeaponObject);
 }
 
+[[maybe_unused]] fcip::dualsense::Weapon AdaptiveWeapon(uint32_t player) {
+    using fcip::dualsense::Weapon;
+    if (!GuestOk(player) || InCutscene(player) || !R32(player + kPlayerWeaponObject)) return Weapon::Off;
+    const auto id = static_cast<fcip::dualsense::WeaponId>(R32(player + kPlayerWeapon));
+    return fcip::dualsense::WeaponFor(id, R32(player + kPlayerMountedEntity) != 0, R8(player + kPlayerAkimbo) != 0);
+}
+
+[[maybe_unused]] void PlayFeedback(fcip::dualsense::Weapon weapon, uint8_t hands) {
+    const uint32_t pad = g_feedback_pad.load(std::memory_order_relaxed);
+    if (!pad || K::KbmActive() || weapon == fcip::dualsense::Weapon::Off) return;
+    const uint32_t strength = g_native_rumble.load(std::memory_order_relaxed) ? 0 : fcip::Get().vibration_strength;
+    fcip::dualsense::FiredWeapon(weapon, hands, g_dualsense_held.load(std::memory_order_relaxed), pad, strength);
+}
+
+[[maybe_unused]] uint32_t AdaptiveFireActions(uint32_t player, uint32_t actions) {
+    if (player == g_local_player && !K::KbmActive()) {
+        return actions & ~g_dualsense_fire_block.load(std::memory_order_relaxed);
+    }
+    return actions;
+}
+
 // the slot of the weapon in hand, or the one a switch is heading to; 0 when unknown
 uint32_t CurrentSlot(uint32_t player) {
     uint32_t pending = R32(player + kPlayerPendingSlot);
@@ -481,6 +519,39 @@ void GamePad(int port, input::Pad& pad) {
     if (port != KeysPort()) return;
     bool start = std::chrono::steady_clock::now().time_since_epoch().count() < g_start_until;
     K::TrackKeys(pad.connected && !Neutral(pad), MenuOpen());
+    if constexpr (!kEditor) {
+        const auto pad_info = dualsense::PadForPort(port);
+        const uint32_t device = pad_info.dualsense ? pad_info.id : 0;
+        g_dualsense_device.store(device, std::memory_order_relaxed);
+        const bool gameplay = !MenuOpen() && !InMenu() && !OnTitle() && !K::TextEntry() && !UpdatingClient().split;
+        const uint32_t feedback_pad = gameplay ? pad_info.id : 0;
+        if (g_feedback_pad.exchange(feedback_pad, std::memory_order_relaxed) != feedback_pad) {
+            g_native_rumble.store(false, std::memory_order_relaxed);
+        }
+        using dualsense::Weapon;
+        thread_local dualsense::TriggerInput trigger_input;
+        Weapon weapon = Weapon::Off;
+        const bool opening_menu = (pad.buttons & (input::kStart | input::kBack)) != 0;
+        const bool adaptive = device && gameplay && !opening_menu && !K::KbmActive() && Get().dualsense.triggers;
+        if (adaptive) {
+            weapon = AdaptiveWeapon(g_local_player);
+            if (weapon == Weapon::Throw) weapon = Weapon::Off;
+        }
+        uint8_t left = pad.left_trigger;
+        uint8_t right = pad.right_trigger;
+        trigger_input.Apply(weapon, left, right);
+        uint32_t blocked = 0;
+        uint8_t held = 0;
+        if (weapon != Weapon::Off && right == 0) blocked |= kFireBit;
+        if (weapon == Weapon::Akimbo && left == 0) blocked |= kSecondaryFireBit;
+        if (weapon != Weapon::Off && right != 0) held |= dualsense::kRightTriggerEffect;
+        if (weapon == Weapon::Akimbo && left != 0) held |= dualsense::kLeftTriggerEffect;
+        g_dualsense_held.store(held, std::memory_order_relaxed);
+        g_dualsense_fire_block.store(blocked, std::memory_order_relaxed);
+        if (!gameplay && g_dualsense_active.exchange(false, std::memory_order_relaxed)) {
+            dualsense::Update(-1, 0, Weapon::Off, 0, false, 100, 100);
+        }
+    }
     g_pad_y = pad.buttons & input::kY;
     g_pad_aim = pad.buttons & input::kRightThumb;
     if (MenuOpen()) {
@@ -509,6 +580,13 @@ void GamePad(int port, input::Pad& pad) {
 
 void GameRumble(int port, uint16_t& left, uint16_t& right) {
     if (port == KeysPort() && K::KbmActive()) left = right = 0;
+    if constexpr (!kEditor) {
+        if (port == KeysPort()) g_native_rumble.store(left || right, std::memory_order_relaxed);
+        if (dualsense::Rumble(port, left, right)) {
+            left = right = 0;
+            return;
+        }
+    }
     uint32_t strength = fcip::Get().vibration_strength;
     left = uint16_t(std::min<uint32_t>(left * strength / 100, 0xFFFF));
     right = uint16_t(std::min<uint32_t>(right * strength / 100, 0xFFFF));
@@ -672,11 +750,16 @@ PPC_FUNC(GUEST(CPlayer_Zoom)) {
 PPC_FUNC(GUEST(CPlayer_Fire)) {
     uint32_t player = uint32_t(ctx.r[3]);
     uint32_t cmd = uint32_t(ctx.r[4]);
-    bool second = Local(player, cmd) && (ctx.r[5] & 0xFF) && AkimboKeys(player) && Held(K::kAim);
-    uint32_t actions = second ? R32(cmd + kCmdActions) : 0;
-    if (second) W32(cmd + kCmdActions, actions | kSecondaryFireBit);
+    if (!Local(player, cmd)) {
+        GUEST_ORIG(CPlayer_Fire)(ctx, base);
+        return;
+    }
+    uint32_t saved = R32(cmd + kCmdActions);
+    uint32_t actions = kEditor ? saved : AdaptiveFireActions(player, saved);
+    if ((ctx.r[5] & 0xFF) && AkimboKeys(player) && Held(K::kAim)) actions |= kSecondaryFireBit;
+    if (actions != saved) W32(cmd + kCmdActions, actions);
     GUEST_ORIG(CPlayer_Fire)(ctx, base);
-    if (second) W32(cmd + kCmdActions, actions);
+    if (actions != saved) W32(cmd + kCmdActions, saved);
 }
 
 // (player, cmd): the pad's Y is a tap for feral run and a hold for feral vision. The keys get one each, both on the
@@ -719,9 +802,28 @@ PPC_FUNC(GUEST(CAimHelper_AutoAim)) {
 
 // (this): fires the weapon, which the auto aim flag helps onto the target; local player only
 PPC_FUNC(GUEST(CPlayer_FireWeapon)) {
+    using namespace fcip::dualsense;
     uint32_t player = uint32_t(ctx.r[3]);
     AutoAimOverride over = player == g_local_player ? SuppressAutoAim(player) : AutoAimOverride{};
+    const bool local = !kEditor && player && player == g_local_player && g_feedback_pad.load(std::memory_order_relaxed);
+    Weapon weapon = Weapon::Off;
+    uint32_t previous_shot = 0;
+    if (local) {
+        weapon = AdaptiveWeapon(player);
+        previous_shot = R32(player + kPlayerLastShotTime);
+    }
+    LocalShot shot(weapon);
     GUEST_ORIG(CPlayer_FireWeapon)(ctx, base);
+    if (local && shot.Confirmed(R32(player + kPlayerLastShotTime) != previous_shot)) {
+        uint8_t effects = kRightTriggerEffect;
+        if (weapon == Weapon::Akimbo) {
+            const uint32_t hands = R32(player + kPlayerFiringHands);
+            effects = 0;
+            if (hands & kFiringRightHand) effects |= kRightTriggerEffect;
+            if (hands & kFiringLeftHand) effects |= kLeftTriggerEffect;
+        }
+        PlayFeedback(weapon, effects);
+    }
     RestoreAutoAim(over);
 }
 
@@ -759,6 +861,37 @@ PPC_FUNC(GUEST(CPlayer_UpdateView)) {
     uint32_t cmd = g_local_cmd;
     if (local && cmd && fcip::g_noclip_move) fcip::g_noclip_move(ctx, player, cmd);
     if (local && fcip::g_play_tick) fcip::g_play_tick(ctx);
+    if constexpr (!kEditor) {
+        if (local) {
+            using fcip::dualsense::Weapon;
+            const auto& ds = fcip::Get().dualsense;
+            const int port = KeysPort();
+            const uint32_t device = g_dualsense_device.load(std::memory_order_relaxed);
+            const bool opening_menu = K::BindDown(K::kPause) || K::BindDown(K::kObjectives);
+            const bool playing = !fcip::MenuOpen() && !fcip::InMenu() && !fcip::OnTitle() && !UpdatingClient().split;
+            const bool active = device && !K::KbmActive() && playing && !opening_menu;
+            thread_local fcip::dualsense::ActionFeedback actions;
+            Weapon weapon = Weapon::Off;
+            const bool observe =
+                g_feedback_pad.load(std::memory_order_relaxed) && playing && !opening_menu && !K::KbmActive();
+            if (observe) {
+                weapon = AdaptiveWeapon(player);
+                const auto action = static_cast<fcip::dualsense::Action>(R32(player + kPlayerAction));
+                const auto cue = actions.Observe(player, action, weapon);
+                if (cue != Weapon::Off) PlayFeedback(cue, fcip::dualsense::kRightTriggerEffect);
+            } else {
+                actions = {};
+            }
+            if (!ds.triggers || weapon == Weapon::Throw) weapon = Weapon::Off;
+            if (active) {
+                g_dualsense_active.store(true, std::memory_order_relaxed);
+                fcip::dualsense::Update(port, device, weapon, g_dualsense_held.load(std::memory_order_relaxed),
+                                        ds.haptics, ds.haptic_strength, ds.trigger_strength);
+            } else if (g_dualsense_active.exchange(false, std::memory_order_relaxed)) {
+                fcip::dualsense::Update(-1, 0, Weapon::Off, 0, false, 100, 100);
+            }
+        }
+    }
     GUEST_ORIG(CPlayer_UpdateView)(ctx, base);
 }
 
@@ -789,7 +922,10 @@ PPC_FUNC(GUEST(CPlayer_ProcessView)) {
 // (this) a checkpoint reload frees the player before the new one's first ProcessView
 PPC_FUNC(GUEST(CPlayer_Destruct)) {
     uint32_t player = uint32_t(ctx.r[3]);
-    g_local_player.compare_exchange_strong(player, 0);
+    if (g_local_player.compare_exchange_strong(player, 0) && !kEditor &&
+        g_dualsense_active.exchange(false, std::memory_order_relaxed)) {
+        fcip::dualsense::Update(-1, 0, fcip::dualsense::Weapon::Off, 0, false, 100, 100);
+    }
     GUEST_ORIG(CPlayer_Destruct)(ctx, base);
 }
 
