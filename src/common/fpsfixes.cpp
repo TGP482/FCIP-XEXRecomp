@@ -281,24 +281,6 @@ void WaterBobRoll(PPCContext& ctx, uint8_t*) {
     ctx.f[kBobDepth] = float(std::pow(ctx.f[kBobDepth], frames));
 }
 
-// Riding view
-
-// A rider's view eases onto the vehicle's lean by a tenth each update, tuned to the console's 30 fps, so at high frame
-// rates it leaned and shook with the vehicle. It now eases by a tenth each console frame.
-
-constexpr uint32_t kPlayerLeanShare = 0x8D8;
-
-PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_RideView));
-
-// (player, its angles on the vehicle, view angles out, whether to ease, whether to pitch with the vehicle)
-PPC_FUNC(GUEST(CPlayer_RideView)) {
-    uint32_t share_at = uint32_t(ctx.r[3]) + kPlayerLeanShare;
-    float share = GF(share_at);
-    WF(share_at, float(1.0 - std::pow(1.0 - share, ConsoleFrames())));
-    GUEST_ORIG(CPlayer_RideView)(ctx, base);
-    WF(share_at, share);
-}
-
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
@@ -333,6 +315,9 @@ PPC_FUNC(GUEST(VirtualKeyboard_Update)) {
 // past the last tick missed the turn that came next and snapped back at every tick. The last tick's pose and time over
 // are put back before the world steps again. A body the game moves itself shows as moved. Living entities and the
 // independent list (particles, ropes, cloth) still step every frame.
+// The engine rebuilds a vehicle's wheel parts from each wheel's suspension length, spin and steering whenever the game
+// sends a drive action, which a driver does every frame, so blended parts went back to the last tick's. The wheels'
+// length and spin are blended instead and the parts rebuilt from them.
 
 // CPhysicalWorld: time granularity, its carry and tick count, the active rigid list
 constexpr uint32_t kWorldGranularity = 0x3C;
@@ -348,12 +333,20 @@ constexpr uint32_t kEntityPosition = 0x118;
 // CRigidEntity: time over from its last step, owed by its next and shown ahead by GetStatus until then
 constexpr uint32_t kEntityTimeOver = 0x1B0;
 constexpr uint32_t kEntityMaxStep = 0x1D0;  // seconds, its longest step
+// CWheeledVehicleEntity: hull part count, its wheels' parts come after them, and the wheels
+constexpr uint32_t kVehicleHullParts = 0xE24;
+constexpr uint32_t kVehicleWheels = 0x6CC;
+constexpr uint32_t kWheelSize = 0xEC;
+constexpr uint32_t kWheelLength = 0x30;    // suspension length
+constexpr uint32_t kWheelSpin = 0x38;      // radians
+constexpr uint32_t kWheelSpinRate = 0x3C;  // radians per second
 // a part: position and orientation relative to its entity
 constexpr uint32_t kPartSize = 0x54;
 constexpr uint32_t kPartPosition = 0xC;
 constexpr uint32_t kPartRotation = 0x18;
 
 constexpr float kTick = 1.0f / 30.0f;
+constexpr float kTurn = 6.2831853f;
 constexpr uint32_t kMaxParts = 32;
 constexpr uint32_t kMaxBodies = 4096;
 
@@ -365,8 +358,17 @@ struct Pose {
 
 using Body = std::vector<Pose>;  // the entity, then its parts
 
+struct Wheel {
+    float length;
+    float spin;
+    float spin_rate;
+};
+
+using Wheels = std::vector<Wheel>;  // empty for a body without wheels
+
 struct Sample {
     Body body;
+    Wheels wheels;
     float time_over;
 };
 
@@ -375,6 +377,7 @@ struct TickedBody {
     Sample before;
     Sample after;  // the last tick
     Body shown;
+    Wheels shown_wheels;
     std::vector<bool> blended;  // per pose, whether shown is ours; the game may set a part itself
     bool moved;                 // the game moved it since the last tick
 };
@@ -429,6 +432,35 @@ static Pose Blend(const Pose& a, const Pose& b, float t) {
     return pose;
 }
 
+static Wheels ReadWheels(uint32_t entity) {
+    Wheels wheels;
+    if (R32(entity) != SYM_WheeledVehicleEntity_vtable) return wheels;
+    uint32_t hull = R32(entity + kVehicleHullParts);
+    for (uint32_t i = hull; i < PartCount(entity); i++) {
+        uint32_t wheel = entity + kVehicleWheels + (i - hull) * kWheelSize;
+        wheels.push_back({GF(wheel + kWheelLength), GF(wheel + kWheelSpin), GF(wheel + kWheelSpinRate)});
+    }
+    return wheels;
+}
+
+// also rebuilds the wheel parts, with the steering the game set
+static void WriteWheels(PPCContext& ctx, uint32_t entity, const Wheels& wheels) {
+    for (size_t i = 0; i < wheels.size(); i++) {
+        uint32_t wheel = entity + kVehicleWheels + uint32_t(i) * kWheelSize;
+        WF(wheel + kWheelLength, wheels[i].length);
+        WF(wheel + kWheelSpin, wheels[i].spin);
+    }
+    CallGuest(ctx, SYM_WheeledVehicle_PlaceWheels, {entity});
+}
+
+// span is the seconds between the two; the spin rate tells how many turns the wheel made in them
+static Wheel BlendWheel(const Wheel& a, const Wheel& b, float t, float span) {
+    float expected = (a.spin_rate + b.spin_rate) * 0.5f * span;
+    float turned = b.spin - a.spin;
+    turned += kTurn * std::round((expected - turned) / kTurn);
+    return {a.length + (b.length - a.length) * t, a.spin + turned * t, b.spin_rate};
+}
+
 // every body the world steps on its ticks; the list only ever holds live entities
 template <class Visit>
 static void ForTickedEntities(uint32_t world, Visit visit) {
@@ -449,8 +481,10 @@ static void ForBlended(uint32_t world, Visit visit) {
 }
 
 // the last tick's poses back where the blended ones are still shown, and the time over it left
-static void RestoreTicked(uint32_t world) {
-    ForBlended(world, [](uint32_t entity, TickedBody& body) {
+static void RestoreTicked(PPCContext& ctx, uint32_t world) {
+    ForBlended(world, [&ctx](uint32_t entity, TickedBody& body) {
+        if (!body.shown_wheels.empty()) WriteWheels(ctx, entity, body.after.wheels);
+        body.shown_wheels.clear();
         Body now = ReadBody(entity);
         for (size_t i = 0; i < body.blended.size() && i < now.size(); i++) {
             if (body.blended[i] && now[i] == body.shown[i]) WriteBodyPose(entity, i, body.after.body[i]);
@@ -466,12 +500,12 @@ static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
         auto found = before.find(entity);
         if (found == before.end()) return;
         const Sample& start = found->second;
-        Sample after{ReadBody(entity), 0.0f};
+        Sample after{ReadBody(entity), ReadWheels(entity), 0.0f};
         auto last = g_ticked.find(entity);
         bool known = last != g_ticked.end();
         bool moved = known && start.body[0] != last->second.after.body[0];
         bool follows = known && !moved && !last->second.moved && last->second.before.body.size() == after.body.size();
-        ticked[entity] = TickedBody{follows ? last->second.before : start, start, after, {}, {}, moved};
+        ticked[entity] = TickedBody{follows ? last->second.before : start, start, after, {}, {}, {}, moved};
     });
     return ticked;
 }
@@ -484,8 +518,8 @@ static void HideTimeOver(uint32_t world) {
 }
 
 // since is how long after the earlier tick the frame is shown; each tick's pose is short of it by its time over
-static void ShowTicked(uint32_t world, float since) {
-    ForBlended(world, [since](uint32_t entity, TickedBody& body) {
+static void ShowTicked(PPCContext& ctx, uint32_t world, float since) {
+    ForBlended(world, [&ctx, since](uint32_t entity, TickedBody& body) {
         Body now = ReadBody(entity);
         if (now.size() != body.after.body.size() || body.before.body.size() != body.after.body.size()) return;
         float step = GF(entity + kEntityMaxStep);
@@ -498,14 +532,19 @@ static void ShowTicked(uint32_t world, float since) {
         float to_at = late ? kTick - body.after.time_over : before_at;
         float span = to_at - from_at;
         float t = span > 0.0f ? std::clamp((shown_at - from_at) / span, 0.0f, 1.0f) : 1.0f;
+        size_t wheels = body.after.wheels.size();
         body.shown.resize(now.size());
         body.blended.assign(now.size(), false);
-        for (size_t i = 0; i < now.size(); i++) {
+        for (size_t i = 0; i < now.size() - wheels; i++) {
             if (now[i] != body.after.body[i]) continue;
             body.shown[i] = Blend(from.body[i], to.body[i], t);
             body.blended[i] = true;
             WriteBodyPose(entity, i, body.shown[i]);
         }
+        for (size_t i = 0; i < wheels; i++) {
+            body.shown_wheels.push_back(BlendWheel(from.wheels[i], to.wheels[i], t, span));
+        }
+        if (wheels > 0) WriteWheels(ctx, entity, body.shown_wheels);
     });
 }
 
@@ -605,13 +644,15 @@ PPC_EXTERN_FUNC(GUEST_ORIG(PhysicalWorld_TimeStep));
 // (world, f1 frame time)
 PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     uint32_t world = uint32_t(ctx.r[3]);
-    RestoreTicked(world);
+    double frame_time = ctx.f[1];
+    RestoreTicked(ctx, world);
+    ctx.f[1] = frame_time;  // the wheel rebuild's guest calls change it
     ListLivingBody(PlayerPhysics(fcip::LocalPlayer()));
     RestoreLivingBodies(world);
     WF(world + kWorldGranularity, kTick);
     std::unordered_map<uint32_t, Sample> before;
     ForTickedEntities(world, [&before](uint32_t entity) {
-        before[entity] = Sample{ReadBody(entity), GF(entity + kEntityTimeOver)};
+        before[entity] = Sample{ReadBody(entity), ReadWheels(entity), GF(entity + kEntityTimeOver)};
     });
     uint32_t ticks = R32(world + kWorldTicks);
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
@@ -625,7 +666,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     HideTimeOver(world);
     // the carry runs from minus half a tick to half a tick after each tick
     float since = std::clamp(GF(world + kWorldCarry) / kTick + 0.5f, 0.0f, 1.0f) * kTick;
-    ShowTicked(world, since);
+    ShowTicked(ctx, world, since);
 }
 
 // Boats

@@ -89,7 +89,6 @@ CPlayer_FireWeapon = 0x82257950
 CPlayer_ProcessMovements = 0x8225FB70
 CPlayer_ProcessView = 0x8226F5E8
 CPlayer_ReloadUse = 0x82266578
-CPlayer_RideView = 0x82263608
 CPlayer_SelectWeaponSlot = 0x82267C48
 CPlayer_UpdateView = 0x8225D0C8
 CPlayer_Zoom = 0x82266208
@@ -246,6 +245,9 @@ RigidEntity_StartStep = 0x825455C0
 # CryGame: a boat's water, before each of its physics steps, (vehicle, f1 step)
 Boat_WaterStep = 0x821E64E8
 
+# CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
+WheeledVehicle_PlaceWheels = 0x8255B380
+
 # CryAISystem: the AI system's update, once a frame
 AISystem_Update = 0x822A79B0
 
@@ -302,6 +304,9 @@ ObjManager_pointer = 0x82913474
 RenderTargets_Depth = 0x829160DC
 Renderer_pointer = 0x829127E8
 Terrain_SectorsPerSide = 0x828B400C
+
+# CryPhysics: a wheeled vehicle's
+WheeledVehicleEntity_vtable = 0x8207E228
 
 # CryGame, the debug page: the save and user managers
 SaveManager_pointer = 0x8293A79C
@@ -592,10 +597,11 @@ call = "RawViewAngles"
 on_true = 0x8225DAA0
 regs = ["r31"]
 
-[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it; calls the game
+[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it
 at = 0x8225DAD4
 call = "RawViewKeepsHeight"
 on_true = 0x8225DB38
+regs = ["r31"]
 
 # Title Update 1 (TU_1AL61US_0000004000000.0000000000081): the game code is built patched by it when it is in assets
 [[update]]
