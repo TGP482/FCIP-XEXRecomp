@@ -281,6 +281,24 @@ void WaterBobRoll(PPCContext& ctx, uint8_t*) {
     ctx.f[kBobDepth] = float(std::pow(ctx.f[kBobDepth], frames));
 }
 
+// Riding view
+
+// A rider's view eases onto the vehicle's lean by a tenth each update, tuned to the console's 30 fps, so at high frame
+// rates it leaned and shook with the vehicle. It now eases by a tenth each console frame.
+
+constexpr uint32_t kPlayerLeanShare = 0x8D8;
+
+PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_RideView));
+
+// (player, its angles on the vehicle, view angles out, whether to ease, whether to pitch with the vehicle)
+PPC_FUNC(GUEST(CPlayer_RideView)) {
+    uint32_t share_at = uint32_t(ctx.r[3]) + kPlayerLeanShare;
+    float share = GF(share_at);
+    WF(share_at, float(1.0 - std::pow(1.0 - share, ConsoleFrames())));
+    GUEST_ORIG(CPlayer_RideView)(ctx, base);
+    WF(share_at, share);
+}
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
@@ -310,9 +328,11 @@ PPC_FUNC(GUEST(VirtualKeyboard_Update)) {
 // bodies now step on 30 fps ticks through the world's own time granularity. A tick a body can't finish in whole
 // steps leaves time over, which the next tick owes and which the engine shows by pushing the pose ahead along the
 // velocity. Frames between ticks keep that time owed, and while they run each body is shown blended from its last
-// two ticks at the times they reached, with the time over kept aside so the pose isn't pushed ahead as well. The
-// last tick's pose and time over are put back before the world steps again. A body the game moves itself shows as
-// moved. Living entities and the independent list (particles, ropes, cloth) still step every frame.
+// three ticks at the times they reached, with the time over kept aside so the pose isn't pushed ahead as well. The
+// last tick falls short of its time by up to a step, so bodies that leave time over are shown a step late: running on
+// past the last tick missed the turn that came next and snapped back at every tick. The last tick's pose and time over
+// are put back before the world steps again. A body the game moves itself shows as moved. Living entities and the
+// independent list (particles, ropes, cloth) still step every frame.
 
 // CPhysicalWorld: time granularity, its carry and tick count, the active rigid list
 constexpr uint32_t kWorldGranularity = 0x3C;
@@ -327,6 +347,7 @@ constexpr uint32_t kEntityPartCount = 0x104;
 constexpr uint32_t kEntityPosition = 0x118;
 // CRigidEntity: time over from its last step, owed by its next and shown ahead by GetStatus until then
 constexpr uint32_t kEntityTimeOver = 0x1B0;
+constexpr uint32_t kEntityMaxStep = 0x1D0;  // seconds, its longest step
 // a part: position and orientation relative to its entity
 constexpr uint32_t kPartSize = 0x54;
 constexpr uint32_t kPartPosition = 0xC;
@@ -350,17 +371,15 @@ struct Sample {
 };
 
 struct TickedBody {
-    Body before;
-    Body after;
+    Sample older;  // before's tick over again when there is none to blend from
+    Sample before;
+    Sample after;  // the last tick
     Body shown;
     std::vector<bool> blended;  // per pose, whether shown is ours; the game may set a part itself
-    float before_time_over;
-    float time_over;  // after's, kept here between frames
-    bool moved;       // the game moved it since the last tick
+    bool moved;                 // the game moved it since the last tick
 };
 
 static std::unordered_map<uint32_t, TickedBody> g_ticked;
-
 
 static Pose ReadPose(uint32_t position, uint32_t rotation) {
     Pose pose;
@@ -393,7 +412,7 @@ static void WriteBodyPose(uint32_t entity, size_t i, const Pose& pose) {
     WritePose(part + kPartPosition, part + kPartRotation, pose);
 }
 
-// positions lerped, orientations normalised lerped along the shorter arc; t past 1 runs on ahead
+// positions lerped, orientations normalised lerped along the shorter arc
 static Pose Blend(const Pose& a, const Pose& b, float t) {
     Pose pose;
     for (int i = 0; i < 3; i++) pose.position[i] = a.position[i] + (b.position[i] - a.position[i]) * t;
@@ -434,9 +453,9 @@ static void RestoreTicked(uint32_t world) {
     ForBlended(world, [](uint32_t entity, TickedBody& body) {
         Body now = ReadBody(entity);
         for (size_t i = 0; i < body.blended.size() && i < now.size(); i++) {
-            if (body.blended[i] && now[i] == body.shown[i]) WriteBodyPose(entity, i, body.after[i]);
+            if (body.blended[i] && now[i] == body.shown[i]) WriteBodyPose(entity, i, body.after.body[i]);
         }
-        if (GF(entity + kEntityTimeOver) == 0.0f) WF(entity + kEntityTimeOver, body.time_over);
+        if (GF(entity + kEntityTimeOver) == 0.0f) WF(entity + kEntityTimeOver, body.after.time_over);
     });
 }
 
@@ -446,17 +465,20 @@ static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
     ForTickedEntities(world, [&](uint32_t entity) {
         auto found = before.find(entity);
         if (found == before.end()) return;
+        const Sample& start = found->second;
+        Sample after{ReadBody(entity), 0.0f};
         auto last = g_ticked.find(entity);
-        bool moved = last != g_ticked.end() && found->second.body[0] != last->second.after[0];
-        Body after = ReadBody(entity);
-        ticked[entity] = TickedBody{found->second.body, after, {}, {}, found->second.time_over, 0.0f, moved};
+        bool known = last != g_ticked.end();
+        bool moved = known && start.body[0] != last->second.after.body[0];
+        bool follows = known && !moved && !last->second.moved && last->second.before.body.size() == after.body.size();
+        ticked[entity] = TickedBody{follows ? last->second.before : start, start, after, {}, {}, moved};
     });
     return ticked;
 }
 
 static void HideTimeOver(uint32_t world) {
     ForBlended(world, [](uint32_t entity, TickedBody& body) {
-        body.time_over = GF(entity + kEntityTimeOver);
+        body.after.time_over = GF(entity + kEntityTimeOver);
         WF(entity + kEntityTimeOver, 0.0f);
     });
 }
@@ -465,14 +487,22 @@ static void HideTimeOver(uint32_t world) {
 static void ShowTicked(uint32_t world, float since) {
     ForBlended(world, [since](uint32_t entity, TickedBody& body) {
         Body now = ReadBody(entity);
-        if (now.size() != body.after.size() || body.before.size() != body.after.size()) return;
-        float span = kTick - body.time_over + body.before_time_over;
-        float t = span > 0.0f ? std::clamp((since + body.before_time_over) / span, 0.0f, 2.0f) : 1.0f;
+        if (now.size() != body.after.body.size() || body.before.body.size() != body.after.body.size()) return;
+        float step = GF(entity + kEntityMaxStep);
+        float shown_at = step < kTick ? since - step : since;  // a step as long as the tick leaves no time over
+        float before_at = -body.before.time_over;
+        bool late = shown_at >= before_at;
+        const Sample& from = late ? body.before : body.older;
+        const Sample& to = late ? body.after : body.before;
+        float from_at = late ? before_at : -kTick - body.older.time_over;
+        float to_at = late ? kTick - body.after.time_over : before_at;
+        float span = to_at - from_at;
+        float t = span > 0.0f ? std::clamp((shown_at - from_at) / span, 0.0f, 1.0f) : 1.0f;
         body.shown.resize(now.size());
         body.blended.assign(now.size(), false);
         for (size_t i = 0; i < now.size(); i++) {
-            if (now[i] != body.after[i]) continue;
-            body.shown[i] = Blend(body.before[i], body.after[i], t);
+            if (now[i] != body.after.body[i]) continue;
+            body.shown[i] = Blend(from.body[i], to.body[i], t);
             body.blended[i] = true;
             WriteBodyPose(entity, i, body.shown[i]);
         }
@@ -596,6 +626,37 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     // the carry runs from minus half a tick to half a tick after each tick
     float since = std::clamp(GF(world + kWorldCarry) / kTick + 0.5f, 0.0f, 1.0f) * kTick;
     ShowTicked(world, since);
+}
+
+// Boats
+
+// Steering tips a boat once a tick, but its 20 ms steps ran one, two and two to a tick, so a turning boat rocked ten
+// times a second, on the console too. In water they now take two equal steps a tick, with the drag scaled to match.
+// On land they keep the 20 ms: a jetski placed on a beach never slid free with equal steps.
+
+constexpr uint32_t kVehicleEntity = 0x04;
+constexpr uint32_t kBoatInWater = 0x14;
+constexpr uint32_t kBoatDrag = 0xC0;
+constexpr uint32_t kBoatSideDrag = 0xC4;
+constexpr float kBoatStep = kTick / 2.0f;
+constexpr double kBoatConsoleStep = 0.02;
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Boat_WaterStep));
+
+// (vehicle, f1 step) before each of its physics steps
+PPC_FUNC(GUEST(Boat_WaterStep)) {
+    uint32_t vehicle = uint32_t(ctx.r[3]);
+    float drag = GF(vehicle + kBoatDrag);
+    float side_drag = GF(vehicle + kBoatSideDrag);
+    double steps = ctx.f[1] / kBoatConsoleStep;
+    uint32_t physics = R32(R32(vehicle + kVehicleEntity) + kEntityPhysics);
+    bool in_water = R8(vehicle + kBoatInWater) != 0;
+    if (physics) WF(physics + kEntityMaxStep, in_water ? kBoatStep : float(kBoatConsoleStep));
+    WF(vehicle + kBoatDrag, float(1.0 - std::pow(1.0 - drag, steps)));
+    WF(vehicle + kBoatSideDrag, float(1.0 - std::pow(1.0 - side_drag, steps)));
+    GUEST_ORIG(Boat_WaterStep)(ctx, base);
+    WF(vehicle + kBoatDrag, drag);
+    WF(vehicle + kBoatSideDrag, side_drag);
 }
 
 // AI ticks

@@ -89,6 +89,7 @@ CPlayer_FireWeapon = 0x82257950
 CPlayer_ProcessMovements = 0x8225FB70
 CPlayer_ProcessView = 0x8226F5E8
 CPlayer_ReloadUse = 0x82266578
+CPlayer_RideView = 0x82263608
 CPlayer_SelectWeaponSlot = 0x82267C48
 CPlayer_UpdateView = 0x8225D0C8
 CPlayer_Zoom = 0x82266208
@@ -241,6 +242,9 @@ PhysicalWorld_TimeStep = 0x825139C8
 
 # CryPhysics: a rigid body's step start, (entity, f1 step)
 RigidEntity_StartStep = 0x825455C0
+
+# CryGame: a boat's water, before each of its physics steps, (vehicle, f1 step)
+Boat_WaterStep = 0x821E64E8
 
 # CryAISystem: the AI system's update, once a frame
 AISystem_Update = 0x822A79B0
@@ -588,11 +592,10 @@ call = "RawViewAngles"
 on_true = 0x8225DAA0
 regs = ["r31"]
 
-[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it
+[[hook]]  # the entity angles path's eye height clamp, skipped when the hook above took it; calls the game
 at = 0x8225DAD4
 call = "RawViewKeepsHeight"
 on_true = 0x8225DB38
-regs = ["r31"]
 
 # Title Update 1 (TU_1AL61US_0000004000000.0000000000081): the game code is built patched by it when it is in assets
 [[update]]

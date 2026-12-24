@@ -67,6 +67,12 @@ constexpr uint32_t kZoomOn = 0x04;
 constexpr uint32_t kZoomLeaving = 0x06;
 constexpr uint32_t kPlayerAkimbo = 0x8E0;  // u8, SECONDARY_FIRE fires the second gun
 constexpr uint32_t kPlayerCutscene = 0xBA3;  // set by BeginCutScene, cleared by EndCutScene
+constexpr uint32_t kPlayerEntity = 0x04;
+constexpr uint32_t kPlayerViewAngles = 0x190;
+constexpr uint32_t kPlayerVehicle = 0x53C;    // entity id, -1 on foot
+constexpr uint32_t kPlayerLeanShare = 0x8D8;  // how much of the vehicle's lean the view takes on each update
+constexpr uint32_t kPlayerLeanPitch = 0x8DC;  // u8, whether it pitches with the vehicle too
+constexpr uint32_t kEntityBoundAngles = 0x3A4;  // CEntity: its angles on what carries it
 constexpr uint32_t kPlayerBlurLock = 0x994;  // u8 set stops every blur write (script SetBlur sets it too)
 // press trackers read an action: press time float +4 (0 idle), consumed u8 +0xC
 constexpr uint32_t kPlayerStanceTracker = 0xBB8;  // MOVEMODE
@@ -773,8 +779,24 @@ bool RawViewAngles(PPCContext& ctx, uint8_t*) {
     return g_raw_view;
 }
 
+// the entity's own angles lean and shake with its vehicle; the game eases a rider's view onto the lean, and it already
+// has this frame, so the share is 0 here
+void EaseRiderView(PPCContext& ctx, uint32_t player) {
+    if (R32(player + kPlayerVehicle) == 0xFFFFFFFF) return;
+    uint32_t share = R32(player + kPlayerLeanShare);
+    WF(player + kPlayerLeanShare, 0.0f);
+    uint32_t angles = R32(player + kPlayerEntity) + kEntityBoundAngles;
+    uint32_t pitch = R8(player + kPlayerLeanPitch);
+    CallGuest(ctx, SYM_CPlayer_RideView, {player, angles, player + kPlayerViewAngles, 1, pitch});
+    W32(player + kPlayerLeanShare, share);
+}
+
 // that path then raises the eye to the height at player +0xAEC, which the head bone's path never does
-bool RawViewKeepsHeight(PPCContext&, uint8_t*) { return std::exchange(g_raw_view, false); }
+bool RawViewKeepsHeight(PPCContext& ctx, uint8_t*) {
+    if (!std::exchange(g_raw_view, false)) return false;
+    EaseRiderView(ctx, uint32_t(ctx.r[31]));
+    return true;
+}
 
 // (this, cmd) applies this frame's look to the entity; the camera, the weapon yaw and the look bones were already built
 // from last frame's, so all of them show it next frame, as on the console
