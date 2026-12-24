@@ -53,6 +53,7 @@ XAudioInitialize                     = 0x8274B4E0
 XAudioRegisterEffects                = 0x8274B738
 XAudioRegisterRenderCallback         = 0x8274B638
 XAudioShutDown                       = 0x8274B5B8
+XAudioSourceVoice_Discontinuity      = 0x8274B1E8
 XAudioSourceVoice_FlushPackets       = 0x8274B0E8
 XAudioSourceVoice_GetPacketPosition  = 0x8274B250
 XAudioSourceVoice_GetStreamPosition  = 0x8274B358
