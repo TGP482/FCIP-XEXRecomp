@@ -618,9 +618,12 @@ static void RestoreLivingBodies(uint32_t world) {
     });
 }
 
+// how far the frame is from the last AI tick to the next
+static float AiTickPart() { return std::clamp(float(g_ai_carry / fcip::kConsoleFrame), 0.0f, 1.0f); }
+
 // a tick frame shows the pose from before its step, which the next frames blend on from
 static void ShowLivingBodies(uint32_t world, bool ticked) {
-    float t = ticked ? 1.0f : std::clamp(float(g_ai_carry / fcip::kConsoleFrame), 0.0f, 1.0f);
+    float t = ticked ? 1.0f : AiTickPart();
     ForLivingBodies(world, [ticked, t](uint32_t entity, LivingBody& body) {
         if (ticked) body.truth = ReadEntityPose(entity);
         body.shown = Blend(body.from, body.to, t);
@@ -742,18 +745,151 @@ void AiScriptTime(PPCContext& ctx, uint8_t*) {
     if (AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.f[1] = g_ai_tick;
 }
 
+// Mounted guns
+
+// An AI turns its mounted gun on the AI's ticks and the gun's script places the gunner behind it, so both turned in
+// 30 fps steps. They now show blended between the last two aims, and the AI gets the true aim back on its ticks.
+// A character's drawn angles are also set on the ticks; gunners and riders now set them every frame. The engine drops
+// a gunner's hand targets once drawn, so his hands let go of the gun between ticks; they are now placed every frame.
+
+// CEntity: whether it is bound to another, and its angles in degrees, in the world and as bound
+constexpr uint32_t kEntityBound = 0x2D;
+constexpr uint8_t kBoundFlag = 0x80;
+constexpr uint32_t kEntityAttached = 0x2E;
+constexpr uint8_t kAttachedFlag = 0x04;
+constexpr uint32_t kEntityId = 0xB8;
+constexpr uint32_t kEntityAngles = 0x374;
+constexpr uint32_t kEntityBoundAngles = 0x3A4;
+constexpr uint32_t kPlayerGun = 0x2B8;     // CPlayer: the entity id its aim turns, 0 for its own
+constexpr uint32_t kPlayerHeldGun = 0x2BC;  // CPlayer: the entity id its hands hold, 0 for none
+constexpr float kSameAngle = 0.1f;      // degrees, past what the physics' quaternions round
+
+struct Angles {
+    float value[3];
+};
+
+struct Gun {
+    uint32_t gunner;  // entity id
+    Angles from;
+    Angles to;  // what the AI last set
+    Angles shown;
+    uint64_t seen;  // the frame its gunner last updated
+};
+
+static std::unordered_map<uint32_t, Gun> g_guns;  // by entity id
+
+static bool Bound(uint32_t entity) {
+    return (R8(entity + kEntityBound) & kBoundFlag) || (R8(entity + kEntityAttached) & kAttachedFlag);
+}
+
+static float Turn(float from, float to) { return std::remainder(to - from, 360.0f); }
+
+static Angles ReadAngles(uint32_t entity) {
+    uint32_t at = entity + (Bound(entity) ? kEntityBoundAngles : kEntityAngles);
+    return {GF(at), GF(at + 4), GF(at + 8)};
+}
+
+static void SetAngles(PPCContext& ctx, uint32_t entity, const Angles& angles) {
+    static const uint32_t vector = mem::AllocSystem(sizeof(Angles));
+    for (int i = 0; i < 3; i++) WF(vector + i * 4, angles.value[i]);
+    CallGuest(ctx, SYM_Entity_SetAngles, {entity, vector, 1, 1, 0});
+}
+
+static uint32_t FindEntity(PPCContext& ctx, uint32_t id) {
+    return uint32_t(CallGuest(ctx, SYM_EntitySystem_GetEntity, {R32(SYM_EntitySystem_pointer), id}));
+}
+
+// the gunner turns with it, as its script places it only after the characters' updates
+static void ShowGun(PPCContext& ctx, uint32_t entity, Gun& gun, float t) {
+    float yaw = gun.shown.value[2];
+    Angles angles;
+    for (int i = 0; i < 3; i++) {
+        angles.value[i] = gun.from.value[i] + Turn(gun.from.value[i], gun.to.value[i]) * t;
+    }
+    SetAngles(ctx, entity, angles);
+    gun.shown = ReadAngles(entity);
+    uint32_t gunner = FindEntity(ctx, gun.gunner);
+    if (!gunner) return;
+    angles = ReadAngles(gunner);
+    angles.value[2] += Turn(yaw, gun.shown.value[2]);
+    SetAngles(ctx, gunner, angles);
+}
+
+// whether the gun is still as shown; the game may turn it itself, as when its gunner leaves
+static bool AsShown(uint32_t entity, const Gun& gun) {
+    Angles now = ReadAngles(entity);
+    for (int i = 0; i < 3; i++) {
+        if (std::abs(Turn(now.value[i], gun.shown.value[i])) > kSameAngle) return false;
+    }
+    return true;
+}
+
+template <class Visit>
+static void ForGuns(PPCContext& ctx, Visit visit) {
+    for (auto at = g_guns.begin(); at != g_guns.end();) {
+        Gun& gun = at->second;
+        uint32_t entity = FindEntity(ctx, at->first);
+        bool manned = entity && g_frames - gun.seen <= 1 && AsShown(entity, gun);
+        if (manned) visit(entity, gun);
+        at = manned ? std::next(at) : g_guns.erase(at);
+    }
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(AISystem_Update));
 
 PPC_FUNC(GUEST(AISystem_Update)) {
-    if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(AISystem_Update)(ctx, base); });
+    if (g_ai_tick == 0.0) {
+        ForGuns(ctx, [&](uint32_t entity, Gun& gun) { ShowGun(ctx, entity, gun, AiTickPart()); });
+        return;
+    }
+    ForGuns(ctx, [&](uint32_t entity, Gun& gun) { ShowGun(ctx, entity, gun, 1.0f); });
+    OnAiTick([&] { GUEST_ORIG(AISystem_Update)(ctx, base); });
+    for (auto& [id, gun] : g_guns) {
+        uint32_t entity = FindEntity(ctx, id);
+        if (!entity) continue;
+        gun.from = gun.to;
+        gun.to = ReadAngles(entity);
+        ShowGun(ctx, entity, gun, AiTickPart());
+    }
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(AIPlayer_Update));
 
+static void PoseGunner(PPCContext& ctx, uint32_t player) {
+    CallGuest(ctx, SYM_Player_SetDrawAngles, {player});
+    if (R32(player + kPlayerHeldGun)) CallGuest(ctx, SYM_Player_PlaceHands, {player});
+}
+
+// an AI tick's update, with its gun at the true aim for its shots
+static void TickAiPlayer(PPCContext& ctx, uint8_t* base, uint32_t player, uint32_t gun_id) {
+    auto known = g_guns.find(gun_id);
+    uint32_t gun = gun_id ? FindEntity(ctx, gun_id) : 0;
+    if (gun && known != g_guns.end()) ShowGun(ctx, gun, known->second, 1.0f);
+    OnAiTick([&] { GUEST_ORIG(AIPlayer_Update)(ctx, base); });
+    if (!gun || R32(player + kPlayerGun) != gun_id) {
+        if (known != g_guns.end()) g_guns.erase(known);
+        return;
+    }
+    if (known != g_guns.end()) {
+        if (AsShown(gun, known->second)) ShowGun(ctx, gun, known->second, AiTickPart());
+        known->second.seen = g_frames;
+        PoseGunner(ctx, player);
+        return;
+    }
+    Angles aim = ReadAngles(gun);
+    g_guns[gun_id] = Gun{R32(R32(player + kPlayerEntity) + kEntityId), aim, aim, aim, g_frames};
+}
+
 // (player) once a frame; also lists the character's living entity to step on the ticks
 PPC_FUNC(GUEST(AIPlayer_Update)) {
-    ListLivingBody(PlayerPhysics(uint32_t(ctx.r[3])));
-    if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(AIPlayer_Update)(ctx, base); });
+    uint32_t player = uint32_t(ctx.r[3]);
+    ListLivingBody(PlayerPhysics(player));
+    uint32_t gun_id = R32(player + kPlayerGun);
+    if (g_ai_tick > 0.0) return TickAiPlayer(ctx, base, player, gun_id);
+    auto gun = g_guns.find(gun_id);
+    if (gun != g_guns.end()) gun->second.seen = g_frames;
+    uint32_t entity = R32(player + kPlayerEntity);
+    if (entity && (gun_id || R32(player + kPlayerHeldGun) || Bound(entity))) PoseGunner(ctx, player);
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(LivingEntity_StartStep));

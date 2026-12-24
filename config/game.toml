@@ -254,6 +254,16 @@ AISystem_Update = 0x822A79B0
 # CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
 AIPlayer_Update = 0x8228FD98
 
+# CryGame: sets the angles a character is drawn at from its entity's, (player)
+Player_SetDrawAngles = 0x8223C5B0
+
+# CryGame: pins a gunner's hands to its mounted gun for the next draw, (player)
+Player_PlaceHands = 0x82241CA0
+
+# CryEntitySystem: an entity by its id, (system, id), and its angles, (entity, Vec3, 1, 1, 0) as the script's SetAngles
+EntitySystem_GetEntity = 0x820D19B8
+Entity_SetAngles = 0x820B1F48
+
 # CryPhysics: a living entity's step start and step, (entity, f1 step)
 LivingEntity_StartStep = 0x8254FB38
 LivingEntity_Step = 0x82553710
@@ -307,6 +317,9 @@ Terrain_SectorsPerSide = 0x828B400C
 
 # CryPhysics: a wheeled vehicle's
 WheeledVehicleEntity_vtable = 0x8207E228
+
+# CryEntitySystem
+EntitySystem_pointer = 0x829122B0
 
 # CryGame, the debug page: the save and user managers
 SaveManager_pointer = 0x8293A79C

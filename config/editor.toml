@@ -186,6 +186,15 @@ AISystem_Update = 0x821C8A88
 # CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
 AIPlayer_Update = 0x8225E0E0
 
+# CryGame: sets the angles a character is drawn at from its entity's, (player)
+Player_SetDrawAngles = 0x82144550
+
+# CryGame: pins a gunner's hands to its mounted gun for the next draw, (player)
+Player_PlaceHands = 0x82149C90
+
+# CryEntitySystem: an entity by its id, (system, id)
+EntitySystem_GetEntity = 0x8218D3D8
+
 # CryPhysics: a living entity's step start and step, (entity, f1 step)
 LivingEntity_StartStep = 0x8244B5C0
 LivingEntity_Step = 0x8244E6A8
