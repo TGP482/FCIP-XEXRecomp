@@ -192,6 +192,9 @@ Player_SetDrawAngles = 0x82144550
 # CryGame: pins a gunner's hands to its mounted gun for the next draw, (player)
 Player_PlaceHands = 0x82149C90
 
+# CryGame: splashes a rain drop on the player's gun or arms, (player)
+Player_RainSplash = 0x8216B550
+
 # CryEntitySystem: an entity by its id, (system, id)
 EntitySystem_GetEntity = 0x8218D3D8
 

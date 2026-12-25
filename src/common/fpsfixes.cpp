@@ -891,6 +891,17 @@ PPC_FUNC(GUEST(Entity_CallScript)) {
     OnScriptTick(ctx, base, GUEST_ORIG(Entity_CallScript));
 }
 
+// Rain on the gun
+
+// Every update in the rain splashes one drop on the player's gun or arms, so at high frame rates they were covered in
+// splashes. The drops now fall on the 30 fps ticks.
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Player_RainSplash));
+
+PPC_FUNC(GUEST(Player_RainSplash)) {
+    if (g_ai_tick > 0.0) GUEST_ORIG(Player_RainSplash)(ctx, base);
+}
+
 // Mounted guns
 
 // An AI turns its mounted gun on the AI's ticks and the gun's script places the gunner behind it, so both turned in
