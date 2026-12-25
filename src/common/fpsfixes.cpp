@@ -874,8 +874,8 @@ void AiScriptUpdate(PPCContext& ctx, uint8_t*) {
     if (g_ai_tick == 0.0 && AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.r[7] = 0;
 }
 
-// Scripts also read the frame time as _frametime. An AI character's now see the time since the last tick there too, or
-// its body heat faded too slowly once dead.
+// Scripts also read the frame time as _frametime and System:GetFrameTime. An AI character's now see the time since the
+// last tick in both, or its body heat faded too slowly once dead and it waited too long to flank.
 
 static void SetScriptFrameTime(PPCContext& ctx, double seconds) {
     uint32_t lua = R32(R32(SYM_ScriptSystem_pointer));
@@ -887,7 +887,7 @@ static void SetScriptFrameTime(PPCContext& ctx, double seconds) {
 static void OnScriptTick(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
     SetScriptFrameTime(ctx, g_ai_tick);
     ctx.f[1] = g_ai_tick;
-    script_call(ctx, base);
+    OnAiTick([&] { script_call(ctx, base); });
     SetScriptFrameTime(ctx, fcip::FrameTime());
 }
 
