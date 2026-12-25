@@ -306,6 +306,7 @@ LivingEntity_GetStatus = 0x8254D5D8
 Entity_ScriptUpdate = 0x820BEAC0
 Entity_ScriptUpdateWith = 0x820BE9A8
 Entity_CallScript = 0x820BEE98
+Entity_CallScriptWith = 0x820BEDD8  # (entity, event, script object)
 
 # Lua: pushes a number, (Lua state, f1), and names the value on top as a global, (Lua state, name)
 Lua_PushNumber = 0x823D7F50
@@ -364,9 +365,10 @@ WheeledVehicleEntity_vtable = 0x8207E228
 # CryEntitySystem
 EntitySystem_pointer = 0x829122B0
 
-# CryScriptSystem: its object and the name of the frame time scripts read
+# CryScriptSystem: its object and the names of the frame time and the time scripts read
 ScriptSystem_pointer = 0x8291288C
 ScriptFrameTime_name = 0x8206E4B8  # "_frametime"
+ScriptTime_name = 0x8206E4B0  # "_time"
 
 # CryGame, the debug page: the save and user managers
 SaveManager_pointer = 0x8293A79C

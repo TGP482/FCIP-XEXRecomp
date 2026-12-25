@@ -237,6 +237,7 @@ LivingEntity_GetStatus = 0x824479A0
 Entity_ScriptUpdate = 0x82133AF8
 Entity_ScriptUpdateWith = 0x82133A08
 Entity_CallScript = 0x82133D60
+Entity_CallScriptWith = 0x82133CA0  # (entity, event, script object)
 
 # Lua: pushes a number, (Lua state, f1), and names the value on top as a global, (Lua state, name)
 Lua_PushNumber = 0x823D0F50
@@ -289,8 +290,9 @@ Timer = 0x828C72A8
 # CryPhysics: a wheeled vehicle's
 WheeledVehicleEntity_vtable = 0x82009CF0
 
-# CryScriptSystem: the name of the frame time scripts read
+# CryScriptSystem: the names of the frame time and the time scripts read
 ScriptFrameTime_name = 0x82004D98  # "_frametime"
+ScriptTime_name = 0x82004DA4  # "_time"
 
 # what src/editor/tools.cpp reads and calls by address
 EditorHandler = 0x8296F758  # EditorInterfaceHandler, a static object
