@@ -333,14 +333,36 @@ void SwayTurn(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFr
 // Fire rate
 
 // A weapon fires on the first frame past its fire_rate, so at 30 fps 0.07 and 0.08 s guns both fired every 0.1 s; at
-// high frame rates they fired up to 40% faster. The gap is now rounded up to console frames.
+// high frame rates they fired up to 40% faster. The gap is now rounded up to console frames. A shot can fall up to a
+// frame late, so the next one counts from when it was due and the pace holds at every frame rate.
+
+struct Hand {
+    uint32_t flag;
+    uint32_t last_shot;  // in its weapon, game time
+};
+constexpr Hand kHands[] = {{1, 28}, {2, 32}};
+
+static double g_fire_gap = 0.0;  // the firing weapon's, 0 for the AI's ticks and slow frames, which already round it
 
 // f13 = the least seconds since the last shot
 void FireGap(PPCContext& ctx, uint8_t*) {
-    double frame = fcip::FrameTime();
-    if (frame >= fcip::kConsoleFrame) return;  // the AI's ticks and slow frames already round it
-    double frames = std::ceil(ctx.f[13] / fcip::kConsoleFrame - 0.01);
-    ctx.f[13] = frames * fcip::kConsoleFrame - frame * 0.5;  // half a frame early, so the pace holds on average
+    g_fire_gap = 0.0;
+    if (fcip::FrameTime() >= fcip::kConsoleFrame) return;
+    g_fire_gap = std::ceil(ctx.f[13] / fcip::kConsoleFrame - 0.01) * fcip::kConsoleFrame;
+    ctx.f[13] = g_fire_gap - 0.001;  // the shot times are rounded to singles
+}
+
+// r11 = the hands firing, r21 = their weapon, f31 = now, in place of the game's storing it
+bool FireTimeKept(PPCContext& ctx, uint8_t*) {
+    double now = ctx.f[31];
+    for (const Hand& hand : kHands) {
+        if (!(uint32_t(ctx.r[11]) & hand.flag)) continue;
+        uint32_t last_shot = uint32_t(ctx.r[21]) + hand.last_shot;
+        double due = GF(last_shot) + g_fire_gap;
+        bool just_due = g_fire_gap > 0.0 && now > due && now - due < fcip::FrameTime();
+        WF(last_shot, float(just_due ? due : now));
+    }
+    return true;
 }
 
 // View turns

@@ -503,6 +503,12 @@ call = "FireGap"
 regs = ["f13"]
 after = true
 
+[[hook]]  # a shot's time stored, f31 = now, r11 = the hands firing, r21 = their weapon
+at = 0x82246010
+call = "FireTimeKept"
+regs = ["r11", "r21", "f31"]
+on_true = 0x82246034
+
 [[hook]]  # f12 = the radar's chosen marker's alpha, before it is cut to a whole number
 at = 0x821E4FE4
 call = "RadarBlink"
