@@ -44,7 +44,22 @@ static double GuestDouble(uint32_t va) {
     return value;
 }
 
+static void WriteGuestDouble(uint32_t va, double value) {
+    uint64_t raw;
+    std::memcpy(&raw, &value, 8);
+    W64(va, raw);
+}
+
 double fcip::FrameTime() { return GuestDouble(SYM_Timer + kTimerFrame); }
+
+// runs the guest call with the timer's frame time reading the time since the last tick
+template <class Call>
+static void OnAiTick(Call call) {
+    double frame = fcip::FrameTime();
+    WriteGuestDouble(SYM_Timer + kTimerFrame, g_ai_tick);
+    call();
+    WriteGuestDouble(SYM_Timer + kTimerFrame, frame);
+}
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Timer_Update));
 
@@ -117,7 +132,8 @@ PPC_FUNC(GUEST(Animation_Step)) {
 // Step ups
 
 // A living entity's position query eases the shown height up a step by at least 0.075 per call, a rate tuned to the
-// console's 30 fps; at high frame rates the step snapped. The least rise now follows the frame time.
+// console's 30 fps; at high frame rates the step snapped. The least rise now follows the frame time. Bodies on the
+// AI's ticks ease once a tick instead (EasedPosition below).
 
 // f12 = 0.075 just loaded
 void StepUpRate(PPCContext& ctx, uint8_t*) { ctx.f[12] *= fcip::FrameTime() / fcip::kConsoleFrame; }
@@ -565,18 +581,33 @@ static void ShowTicked(PPCContext& ctx, uint32_t world, float since) {
 // AI characters' living entities step on the AI's ticks (AI ticks below), shown blended from their last two ticks.
 // So does the local player's: its step pins it at the foot of a steep slope and pushes it off by a fixed amount each
 // step, tuned to the console's 30 fps steps, so at high frame rates it bounced back off small ledges.
+// The position query's easing up a step takes the blended height, still at the foot of the step, for the end of the
+// climb and stops. The tick now eases the true position and the frames blend between the eased ones.
 
 constexpr uint32_t kWorldLiving = 0x1D0;
+// CLivingEntity: the position its query last showed, the rise's rate and what is left of it, set once it steps up
+constexpr uint32_t kLivingEase = 0x77C;
+constexpr uint32_t kLivingEaseLeft = 0x78C;
+constexpr uint32_t kLivingSteppedUp = 0x790;
 constexpr uint64_t kLivingBodyFrames = 2;  // frames a body stays listed after its CPlayer last updated
 constexpr uint32_t kEntityPhysics = 0x250;  // CEntity
 constexpr uint32_t kPlayerEntity = 0x04;    // CPlayer
 
+// pe_status_pos: its type, the part asked for, -1 for the whole entity, and the position
+constexpr uint32_t kStatusSize = 0x60;
+constexpr uint32_t kStatusPartId = 0x4;
+constexpr uint32_t kStatusPart = 0x8;
+constexpr uint32_t kStatusPosition = 0x18;
+
 using Position = std::array<float, 3>;
+using Ease = std::array<float, 5>;  // kLivingEase to kLivingEaseLeft
 
 struct LivingBody {
     Position from;
-    Position to;  // its true position, as the last tick left it
+    Position to;
     Position shown;
+    Position truth;  // as the last tick left it, not eased
+    Ease ease;       // the easing after the last tick
     uint64_t seen = 0;
     bool placed = false;
 };
@@ -592,14 +623,45 @@ static void ListLivingBody(uint32_t physics) {
     if (physics) g_living_bodies[physics].seen = g_frames;
 }
 
-static Position ReadPosition(uint32_t entity) {
-    Position position;
-    for (int i = 0; i < 3; i++) position[i] = GF(entity + kEntityPosition + i * 4);
-    return position;
+template <size_t N>
+static std::array<float, N> ReadFloats(uint32_t va) {
+    std::array<float, N> values;
+    for (uint32_t i = 0; i < N; i++) values[i] = GF(va + i * 4);
+    return values;
 }
 
+template <size_t N>
+static void WriteFloats(uint32_t va, const std::array<float, N>& values) {
+    for (uint32_t i = 0; i < N; i++) WF(va + i * 4, values[i]);
+}
+
+static Position ReadPosition(uint32_t entity) { return ReadFloats<3>(entity + kEntityPosition); }
 static void WritePosition(uint32_t entity, const Position& position) {
-    for (int i = 0; i < 3; i++) WF(entity + kEntityPosition + i * 4, position[i]);
+    WriteFloats(entity + kEntityPosition, position);
+}
+
+static Ease ReadEase(uint32_t entity) { return ReadFloats<5>(entity + kLivingEase); }
+
+// the entity's own position query, which steps its easing
+static Position QueryPosition(PPCContext& ctx, uint32_t entity) {
+    static const uint32_t status = mem::AllocSystem(kStatusSize);
+    for (uint32_t i = 0; i < kStatusSize; i += 4) W32(status + i, 0);
+    W32(status, 1);
+    W32(status + kStatusPartId, ~0u);
+    W32(status + kStatusPart, ~0u);
+    CallGuest(ctx, SYM_LivingEntity_GetStatus, {entity, status});
+    return ReadFloats<3>(status + kStatusPosition);
+}
+
+// one tick of easing; the queries until the next tick then show the entity's position as it is
+static Position EasedPosition(PPCContext& ctx, uint32_t entity, Ease& ease) {
+    WriteFloats(entity + kLivingEase, ease);
+    Position eased;
+    OnAiTick([&] { eased = QueryPosition(ctx, entity); });
+    ease = ReadEase(entity);
+    WF(entity + kLivingEaseLeft, 0.0f);
+    W8(entity + kLivingSteppedUp, 0);
+    return eased;
 }
 
 // the AI bodies in the world's living list, which only ever holds live entities
@@ -619,11 +681,13 @@ static void RestoreLivingBodies(uint32_t world) {
     ForLivingBodies(world, [](uint32_t entity, LivingBody& body) {
         Position now = ReadPosition(entity);
         if (body.placed && now == body.shown) {
-            WritePosition(entity, body.to);
+            WritePosition(entity, body.truth);
             return;
         }
         body.from = now;
         body.to = now;
+        body.truth = now;
+        body.ease = ReadEase(entity);
         body.placed = true;
     });
 }
@@ -634,12 +698,13 @@ static float AiTickPart() {
     return std::clamp(float(1.0 - left / g_ai_span), 0.0f, 1.0f);
 }
 
-static void ShowLivingBodies(uint32_t world, bool ticked) {
+static void ShowLivingBodies(PPCContext& ctx, uint32_t world, bool ticked) {
     float t = AiTickPart();
-    ForLivingBodies(world, [ticked, t](uint32_t entity, LivingBody& body) {
+    ForLivingBodies(world, [&ctx, ticked, t](uint32_t entity, LivingBody& body) {
         if (ticked) {
+            body.truth = ReadPosition(entity);
             body.from = body.to;
-            body.to = ReadPosition(entity);
+            body.to = EasedPosition(ctx, entity, body.ease);
         }
         for (int i = 0; i < 3; i++) body.shown[i] = body.from[i] + (body.to[i] - body.from[i]) * t;
         WritePosition(entity, body.shown);
@@ -673,7 +738,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
         before[entity] = Sample{ReadBody(entity), ReadWheels(entity), GF(entity + kEntityTimeOver), 0.0f};
     });
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
-    ShowLivingBodies(world, g_ai_tick > 0.0);
+    ShowLivingBodies(ctx, world, g_ai_tick > 0.0);
     if (g_ai_tick > 0.0) g_ticked = TickBodies(world, before, float(g_ai_tick));
     HideTimeOver(world);
     ShowTicked(ctx, world, float(g_ai_carry));
@@ -722,24 +787,9 @@ constexpr uint32_t kEntityContainer = 0x254;
 constexpr uint32_t kEntityAiObject = 0x2F8;
 constexpr uint32_t kPlayerUpdate = 0x20;  // CPlayer: its vtable's update
 
-static void WriteGuestDouble(uint32_t va, double value) {
-    uint64_t raw;
-    std::memcpy(&raw, &value, 8);
-    W64(va, raw);
-}
-
 static bool AiCharacterEntity(uint32_t entity) {
     uint32_t container = R32(entity + kEntityContainer);
     return container && R32(R32(container) + kPlayerUpdate) == SYM_AIPlayer_Update;
-}
-
-// runs the guest call with the timer's frame time reading the time since the last tick
-template <class Call>
-static void OnAiTick(Call call) {
-    double frame = fcip::FrameTime();
-    WriteGuestDouble(SYM_Timer + kTimerFrame, g_ai_tick);
-    call();
-    WriteGuestDouble(SYM_Timer + kTimerFrame, frame);
 }
 
 // r7 = whether entity scripts update, r31 the entity: an AI character's OnUpdate waits for a tick

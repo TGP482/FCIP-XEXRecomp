@@ -268,6 +268,9 @@ Entity_SetAngles = 0x820B1F48
 LivingEntity_StartStep = 0x8254FB38
 LivingEntity_Step = 0x82553710
 
+# CryPhysics: a living entity's status query, (entity, pe_status)
+LivingEntity_GetStatus = 0x8254D5D8
+
 # Direct3D device fields the SDK does not know yet
 [layout]
 Device_Predication = 0x32A0  # SetPredication 8273D1E8's select, tile i is 3 << 2i
