@@ -287,6 +287,27 @@ void LoadingFadeStep(PPCContext& ctx, uint8_t*) {
     ctx.r[31] = uint64_t(int64_t(before - int32_t(whole)));
 }
 
+// Flickering lights
+
+// Lights that flicker at random, 360 across the levels, rolled a new brightness every time they were drawn, so at high
+// frame rates they shimmered. Each now keeps its roll for a console frame of real time.
+
+struct FlickerRoll {
+    int64_t frame = -1;  // the console frame it was rolled in
+    uint64_t number = 0;
+};
+
+static std::unordered_map<uint32_t, FlickerRoll> g_flickers;
+
+// r3 = the number just rolled, r31 = the light's flicker
+void LightFlicker(PPCContext& ctx, uint8_t*) {
+    double seconds = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+    int64_t frame = int64_t(seconds / fcip::kConsoleFrame);
+    FlickerRoll& roll = g_flickers[uint32_t(ctx.r[31])];
+    if (roll.frame != frame) roll = {frame, ctx.r[3]};
+    ctx.r[3] = roll.number;
+}
+
 // Underwater bob
 
 // Swimming below p_waterbob_mindepth bobs the view: every update adds a sine of the bob phase to the pitch and roll

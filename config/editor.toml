@@ -435,6 +435,16 @@ call = "LoadingFadeStep"
 regs = ["r31"]
 after = true
 
+[[hook]]  # r3 = the number a randomly flickering light rolled, r31 its flicker
+at = 0x8255E660
+call = "LightFlicker"
+regs = ["r3", "r31"]
+
+[[hook]]  # the same for one that flickers on and off
+at = 0x8255E688
+call = "LightFlicker"
+regs = ["r3", "r31"]
+
 [[hook]]  # f27 = p_waterbob_pitch, before the pitch adds sine times depth times it
 at = 0x82174DE4
 call = "WaterBobPitch"
