@@ -1,5 +1,6 @@
 // Frame rate fixes: what the game tied to its 30 fps console frame now follows the frame time.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -26,13 +27,15 @@ constexpr bool kEditor = std::string_view(IMAGE_XEX) == "ige.xex";
 constexpr uint32_t kClockBaseMs = 0x0;
 constexpr uint32_t kClockStart = 0x10;
 constexpr uint32_t kClockFrequency = 0x18;
+constexpr uint32_t kTimerGame = 0x28;   // the timer's game time, double seconds, held while paused
 constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double seconds
 
 static float g_frame_ms = 0.0f;  // this frame's whole milliseconds for the menus and the UI
-static double g_game_seconds = 0.0;  // the frame times added up
+static double g_game_seconds = 0.0;  // the frame times added up, without pauses
 static uint64_t g_frames = 0;  // frames the timer has stepped
 static double g_ai_carry = 0.0;  // time toward the next AI tick
 static double g_ai_tick = 0.0;  // this frame's AI tick, the time since the last, 0 between ticks
+static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
 
 static double GuestDouble(uint32_t va) {
     uint64_t raw = R64(va);
@@ -58,17 +61,20 @@ PPC_FUNC(GUEST(Timer_Now)) {
 
 // once a frame, sets the frame time
 PPC_FUNC(GUEST(Timer_Update)) {
+    double game = GuestDouble(SYM_Timer + kTimerGame);
     GUEST_ORIG(Timer_Update)(ctx, base);
-    g_game_seconds += fcip::FrameTime();
+    double played = GuestDouble(SYM_Timer + kTimerGame) - game;
+    g_game_seconds += played;
     g_frames++;
     static double carry = 0.0;
     double ms = fcip::FrameTime() * 1000.0 + carry;
     double whole = std::floor(ms);
     carry = ms - whole;
     g_frame_ms = float(whole);
-    g_ai_carry += fcip::FrameTime();
+    g_ai_carry += played;
     g_ai_tick = std::floor(g_ai_carry / fcip::kConsoleFrame) * fcip::kConsoleFrame;
     g_ai_carry -= g_ai_tick;
+    if (g_ai_tick > 0.0) g_ai_span = g_ai_tick;
 }
 
 // the frame time in milliseconds just before the menus and the UI truncate it
@@ -557,17 +563,17 @@ constexpr uint64_t kLivingBodyFrames = 2;  // frames a body stays listed after i
 constexpr uint32_t kEntityPhysics = 0x250;  // CEntity
 constexpr uint32_t kPlayerEntity = 0x04;    // CPlayer
 
+using Position = std::array<float, 3>;
+
 struct LivingBody {
-    Pose from;
-    Pose to;
-    Pose truth;
-    Pose shown;
+    Position from;
+    Position to;  // its true position, as the last tick left it
+    Position shown;
     uint64_t seen = 0;
     bool placed = false;
 };
 
 static std::unordered_map<uint32_t, LivingBody> g_living_bodies;  // by living entity
-static bool g_living_ticked = false;  // the last frame was an AI tick
 
 static uint32_t PlayerPhysics(uint32_t player) {
     uint32_t entity = player ? R32(player + kPlayerEntity) : 0;
@@ -578,9 +584,14 @@ static void ListLivingBody(uint32_t physics) {
     if (physics) g_living_bodies[physics].seen = g_frames;
 }
 
-static Pose ReadEntityPose(uint32_t entity) { return ReadPose(entity + kEntityPosition, entity + kEntityRotation); }
-static void WriteEntityPose(uint32_t entity, const Pose& pose) {
-    WritePose(entity + kEntityPosition, entity + kEntityRotation, pose);
+static Position ReadPosition(uint32_t entity) {
+    Position position;
+    for (int i = 0; i < 3; i++) position[i] = GF(entity + kEntityPosition + i * 4);
+    return position;
+}
+
+static void WritePosition(uint32_t entity, const Position& position) {
+    for (int i = 0; i < 3; i++) WF(entity + kEntityPosition + i * 4, position[i]);
 }
 
 // the AI bodies in the world's living list, which only ever holds live entities
@@ -594,42 +605,37 @@ static void ForLivingBodies(uint32_t world, Visit visit) {
     }
 }
 
-// true positions and orientations back where the blended ones are still shown; the game may set either itself
+// true positions back where the blended ones are still shown; a body the game moved itself shows there at once
 static void RestoreLivingBodies(uint32_t world) {
     std::erase_if(g_living_bodies, [](const auto& entry) { return g_frames - entry.second.seen > kLivingBodyFrames; });
     ForLivingBodies(world, [](uint32_t entity, LivingBody& body) {
-        Pose now = ReadEntityPose(entity);
-        if (body.placed) {
-            if (std::memcmp(now.position, body.shown.position, sizeof(now.position)) == 0) {
-                std::memcpy(now.position, body.truth.position, sizeof(now.position));
-            }
-            if (std::memcmp(now.rotation, body.shown.rotation, sizeof(now.rotation)) == 0) {
-                std::memcpy(now.rotation, body.truth.rotation, sizeof(now.rotation));
-            }
-            WriteEntityPose(entity, now);
+        Position now = ReadPosition(entity);
+        if (body.placed && now == body.shown) {
+            WritePosition(entity, body.to);
+            return;
         }
-        if (!body.placed) body.from = body.to = now;
-        if (g_living_ticked) {
-            body.from = body.to;
-            body.to = now;
-        }
-        body.truth = now;
+        body.from = now;
+        body.to = now;
         body.placed = true;
     });
 }
 
-// how far the frame is from the last AI tick to the next
-static float AiTickPart() { return std::clamp(float(g_ai_carry / fcip::kConsoleFrame), 0.0f, 1.0f); }
+// how far the frame, shown a console frame late, is through the last AI tick
+static float AiTickPart() {
+    double left = fcip::kConsoleFrame - g_ai_carry;
+    return std::clamp(float(1.0 - left / g_ai_span), 0.0f, 1.0f);
+}
 
-// a tick frame shows the pose from before its step, which the next frames blend on from
 static void ShowLivingBodies(uint32_t world, bool ticked) {
-    float t = ticked ? 1.0f : AiTickPart();
+    float t = AiTickPart();
     ForLivingBodies(world, [ticked, t](uint32_t entity, LivingBody& body) {
-        if (ticked) body.truth = ReadEntityPose(entity);
-        body.shown = Blend(body.from, body.to, t);
-        WriteEntityPose(entity, body.shown);
+        if (ticked) {
+            body.from = body.to;
+            body.to = ReadPosition(entity);
+        }
+        for (int i = 0; i < 3; i++) body.shown[i] = body.from[i] + (body.to[i] - body.from[i]) * t;
+        WritePosition(entity, body.shown);
     });
-    g_living_ticked = ticked;
 }
 
 // f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
