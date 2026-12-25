@@ -303,6 +303,14 @@ void WaterBobRoll(PPCContext& ctx, uint8_t*) {
     ctx.f[kBobDepth] = float(std::pow(ctx.f[kBobDepth], frames));
 }
 
+// Swimming up
+
+// Holding jump under water asks for a rise of 25 times the frame time as its speed, which at the console's 30 fps is
+// 0.83 m/s; at high frame rates the player barely rose. It now asks for the console's speed at any frame rate.
+
+// f30 = 25 times the frame time
+void SwimUpSpeed(PPCContext& ctx, uint8_t*) { ctx.f[30] = float(ctx.f[30] / ConsoleFrames()); }
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it

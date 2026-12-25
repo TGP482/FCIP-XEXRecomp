@@ -543,6 +543,12 @@ at = 0x8226F84C
 call = "WaterBobRoll"
 regs = ["f28", "f30"]
 
+[[hook]]  # f30 = 25 times the frame time, the speed jump swims up at
+at = 0x82260D90
+call = "SwimUpSpeed"
+regs = ["f30"]
+after = true
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"
