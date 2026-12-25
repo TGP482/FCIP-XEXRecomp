@@ -1185,6 +1185,77 @@ PPC_FUNC(GUEST(Pad_Update)) {
     GUEST_ORIG(Pad_Update)(ctx, base);
 }
 
+// Camera shake
+
+// A shake is a sine with new random noise each update, so at high frame rates the view buzzed, and each shot's new
+// shake put it back in the middle first. Shakes now run at 30 fps and are blended between those frames.
+
+constexpr uint32_t kShakeTurn = 0x18;  // the three angles shown
+constexpr uint32_t kShakeMove = 0x3C;  // the offset shown
+constexpr uint32_t kShakeStrength = 0x48;
+constexpr uint32_t kShakeLength = 0x54;  // seconds
+constexpr uint32_t kShakeTime = 0x58;    // 0 when new
+constexpr uint32_t kShakeFades = 0x5C;
+
+struct Shake {
+    int frames = 0;  // at 30 fps
+    float strength = 0.0f;
+    bool fades = false;
+    std::array<float, 6> from{};  // the angles, then the offset
+    std::array<float, 6> to{};
+    std::array<float, 6> shown{};
+};
+
+static std::unordered_map<uint32_t, Shake> g_shakes;
+
+static uint32_t ShakeValue(uint32_t shake, uint32_t i) {
+    return shake + (i < 3 ? kShakeTurn + i * 4 : kShakeMove + (i - 3) * 4);
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Shake_Update));
+
+// (shake, f1 frame time)
+PPC_FUNC(GUEST(Shake_Update)) {
+    uint32_t at = uint32_t(ctx.r[3]);
+    Shake& shake = g_shakes[at];
+    float length = GF(at + kShakeLength);
+    float time = GF(at + kShakeTime) + float(ctx.f[1]);
+    if (time >= length) {
+        shake = {};
+        return GUEST_ORIG(Shake_Update)(ctx, base);
+    }
+
+    if (GF(at + kShakeTime) == 0.0f) {
+        shake.frames = 0;
+        shake.to = shake.shown;
+        // applied here instead of by the game
+        shake.strength = GF(at + kShakeStrength);
+        shake.fades = R8(at + kShakeFades) != 0;
+        WF(at + kShakeStrength, 1.0f);
+        W8(at + kShakeFades, 0);
+    }
+
+    while (shake.frames * fcip::kConsoleFrame <= time) {
+        WF(at + kShakeTime, float(shake.frames * fcip::kConsoleFrame));
+        ctx.r[3] = at;
+        ctx.f[1] = fcip::kConsoleFrame;
+        GUEST_ORIG(Shake_Update)(ctx, base);
+
+        shake.frames++;
+        float fade = shake.fades ? float(1.0 - shake.frames * fcip::kConsoleFrame / length) : 1.0f;
+        shake.from = shake.to;
+        for (uint32_t i = 0; i < 6; i++) shake.to[i] = GF(ShakeValue(at, i)) * shake.strength * fade;
+    }
+    WF(at + kShakeLength, length);  // cleared by the last frame
+    WF(at + kShakeTime, time);
+
+    float part = float(time / fcip::kConsoleFrame - (shake.frames - 1));
+    for (uint32_t i = 0; i < 6; i++) {
+        shake.shown[i] = std::lerp(shake.from[i], shake.to[i], part);
+        WF(ShakeValue(at, i), shake.shown[i]);
+    }
+}
+
 // AI ticks
 
 // The AI system fully updates a quarter of its AI objects each call, and the AI characters' updates and scripts count

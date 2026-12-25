@@ -217,6 +217,9 @@ Lights_Add = 0x823E9C18
 Pad_Rumble = 0x82414478
 Pad_Update = 0x82413E28
 
+# CryGame: one of a player's camera shakes, once a frame, (shake, f1 frame time)
+Shake_Update = 0x8224E640
+
 # CryGame: splashes a rain drop on the player's gun or arms, (player)
 Player_RainSplash = 0x8216B550
 
