@@ -907,6 +907,18 @@ PPC_FUNC(GUEST(Player_RainSplash)) {
     if (g_ai_tick > 0.0) GUEST_ORIG(Player_RainSplash)(ctx, base);
 }
 
+// Aim twist
+
+// Another player's body turns to its aim by a quarter of what is left each update, so in system link games it snapped
+// at high frame rates. The share now follows the frame time.
+
+// 4 for a console frame
+static double TwistDivisor() { return 1.0 / (1.0 - std::pow(0.75, ConsoleFrames())); }
+
+// the divisor 4 just loaded, for the yaw and the pitch
+void AimTwistF10(PPCContext& ctx, uint8_t*) { ctx.f[10] = TwistDivisor(); }
+void AimTwistF2(PPCContext& ctx, uint8_t*) { ctx.f[2] = TwistDivisor(); }
+
 // Mounted guns
 
 // An AI turns its mounted gun on the AI's ticks and the gun's script places the gunner behind it, so both turned in

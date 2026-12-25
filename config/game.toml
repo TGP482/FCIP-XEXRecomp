@@ -591,6 +591,18 @@ call = "ScriptTimerWaits"
 on_true = 0x820D20E0
 regs = []
 
+[[hook]]  # f10 = 4, what a player's twist to its aim's yaw is divided by
+at = 0x82241F60
+call = "AimTwistF10"
+regs = ["f10"]
+after = true
+
+[[hook]]  # f2 = the same for its pitch
+at = 0x82241FBC
+call = "AimTwistF2"
+regs = ["f2"]
+after = true
+
 [[hook]]  # r1 the stack holding the speed an animation asks for, r29 the body, before it is asked
 at = 0x820B4614
 call = "WalkSpeed"
