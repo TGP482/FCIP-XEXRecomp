@@ -65,6 +65,15 @@ static void OnAiTick(Call call) {
     WriteGuestDouble(SYM_Timer + kTimerFrame, frame);
 }
 
+// the console's clock, whole milliseconds in singles
+static double ConsoleClock(double seconds) { return float(std::floor(seconds * 1000.0)) * 0.001f; }
+
+// the tick's length by the console's clock, 0 between ticks
+static double ConsoleTick() {
+    double now = g_game_seconds - g_ai_carry;
+    return ConsoleClock(now) - ConsoleClock(now - g_ai_tick);
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(Timer_Update));
 
 // the timer's time source, seconds since start
@@ -1152,9 +1161,7 @@ static std::unordered_map<uint32_t, RumbleAsk> g_rumble_asks;  // the last by mo
 // or 4. A time of 0 takes 2.
 static int RumbleFrames(double seconds) {
     if (seconds <= 0.0) return 2;
-    auto clock = [](int frame) -> double {
-        return float(std::floor((g_game_seconds + frame * fcip::kConsoleFrame) * 1000.0)) * 0.001f;
-    };
+    auto clock = [](int frame) { return ConsoleClock(g_game_seconds + frame * fcip::kConsoleFrame); };
     int frames = 0;
     for (float left = float(seconds); left > 0.0f; frames++) left = float(left - (clock(frames + 1) - clock(frames)));
     return frames;
@@ -1311,14 +1318,19 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdate));
 PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdateWith));
 PPC_EXTERN_FUNC(GUEST_ORIG(Entity_CallScript));
 
-// A rocket's or mortar shell's OnUpdate puffs smoke, and a molotov's fire its flames, up to twice as often at high
-// frame rates, so they now see the ticks' time. A boat's divides the speed it lost over 30 ms by _frametime for its
-// front spray, which came out several times too big, so it now sees a console frame there.
+// Scripts puff smoke, flames, dust and spray once their client OnUpdate's frame times add up to a period, and start
+// again from 0, so the rates followed the frame rate, up to twice the console's. They now see the ticks' time. A boat's
+// divides the speed it lost over 30 ms by _frametime for its front spray, which came out several times too big, so it
+// now sees a console frame there.
 
 // ids in the game's Projectiles table and ClassRegistry.lua
-constexpr uint16_t kDamageArea = 168;                    // ProximityDamage, fire or gas
-constexpr uint16_t kEmitters[] = {55, 56, kDamageArea};  // Rocket, MortarShell
-constexpr uint16_t kBoats[] = {87, 90, 93, 94};          // JetSki, Boat, Zodiac, Sampan
+constexpr uint16_t kDamageArea = 168;  // ProximityDamage, fire or gas
+constexpr uint16_t kEmitters[] = {
+    53, 54, 55, 56, 57,              // MolotovProj, HandGrenade, Rocket, MortarShell, M203Grenade
+    87, 88, 90, 91, 92, 93, 94, 96,  // JetSki, Unimog, Boat, Humvee, Buggy, Zodiac, Sampan, PickupTruck
+    147, kDamageArea, 174, 218,      // RetrievalStation, PickupEvolutions, Gunship
+};
+constexpr uint16_t kBoats[] = {87, 90, 93, 94};
 
 static bool OfClass(uint32_t entity, std::span<const uint16_t> classes) {
     return std::ranges::find(classes, R16(entity + kEntityClass)) != classes.end();
@@ -1332,9 +1344,10 @@ constexpr uint16_t kWheelCounters[] = {88, 91, 92, 96};  // Unimog, Humvee, Bugg
 
 static bool g_wheel_count_waits = false;
 
-// the entity, between its server OnUpdate and its client one, which sprays and counts
+// f31 = the frame time of the entity's client OnUpdate, which puffs, sprays and counts, once its server one ran
 void ClientScriptUpdate(PPCContext& ctx, uint8_t*) {
     uint32_t entity = uint32_t(ctx.r[kEditor ? 31 : 29]);
+    if (OfClass(entity, kEmitters)) ctx.f[31] = ConsoleTick();
     if (OfClass(entity, kBoats)) SetScriptFrameTime(ctx, std::max(fcip::FrameTime(), fcip::kConsoleFrame));
     g_wheel_count_waits = g_ai_tick == 0.0 && OfClass(entity, kWheelCounters);
 }
@@ -1349,7 +1362,6 @@ static void UpdateScript(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
     uint32_t entity = uint32_t(ctx.r[3]);
     if (TickedScript(entity)) return OnScriptTick(ctx, base, script_call);
     bool boat = OfClass(entity, kBoats);
-    if (OfClass(entity, kEmitters)) ctx.f[1] = g_ai_tick;
     script_call(ctx, base);
     g_wheel_count_waits = false;
     if (boat) SetScriptFrameTime(ctx, fcip::FrameTime());
@@ -1395,7 +1407,7 @@ PPC_FUNC(GUEST(Entity_CallScriptWith)) {
     }
     if (g_ai_tick == 0.0) return;
     double now = GuestDouble(SYM_Timer + kTimerGame);
-    SetScriptGlobal(ctx, SYM_ScriptTime_name, std::floor((now - g_ai_carry) * 1000.0) * 0.001);
+    SetScriptGlobal(ctx, SYM_ScriptTime_name, ConsoleClock(now - g_ai_carry));
     GUEST_ORIG(Entity_CallScriptWith)(ctx, base);
     SetScriptGlobal(ctx, SYM_ScriptTime_name, now);
 }
