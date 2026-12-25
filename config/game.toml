@@ -629,6 +629,26 @@ call = "FireGap"
 regs = ["f13"]
 after = true
 
+[[hook]]  # f11 = the radar's chosen marker's alpha, before it is cut to a whole number
+at = 0x821F46E0
+call = "RadarBlink"
+regs = ["f11"]
+
+[[hook]]  # f11 = the same for the compass'
+at = 0x821FE444
+call = "CompassBlink"
+regs = ["f11"]
+
+[[hook]]  # f5 = the same for the HUD's low adrenaline bar
+at = 0x821FB0C0
+call = "AdrenalineBlink"
+regs = ["f5"]
+
+[[hook]]  # f5 = the same for its low breath bar
+at = 0x821FB244
+call = "BreathBlink"
+regs = ["f5"]
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"

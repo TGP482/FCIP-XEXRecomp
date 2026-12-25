@@ -355,6 +355,38 @@ static double FrameShare(double share) { return 1.0 - std::pow(1.0 - share, Cons
 void ViewShareF1(PPCContext& ctx, uint8_t*) { ctx.f[1] = FrameShare(ctx.f[1]); }
 void ViewShareF3(PPCContext& ctx, uint8_t*) { ctx.f[3] = FrameShare(ctx.f[3]); }
 
+// Blinking HUD
+
+// The HUD's low adrenaline and breath bars and the chosen marker on the radar and compass blink by adding the frame
+// time's share to a whole number, which dropped the fraction. At high frame rates they slowed, and past 500 fps the
+// markers stopped. The fraction is now carried.
+
+constexpr int kRadarAlpha = kEditor ? 12 : 11;
+
+static double CarryAlpha(double alpha, double& carry) {
+    double whole = std::floor(alpha + carry);
+    carry += alpha - whole;
+    return whole;
+}
+
+// the alpha just stepped, before it is cut to a whole number
+void RadarBlink(PPCContext& ctx, uint8_t*) {
+    static double carry = 0.0;
+    ctx.f[kRadarAlpha] = CarryAlpha(ctx.f[kRadarAlpha], carry);
+}
+void CompassBlink(PPCContext& ctx, uint8_t*) {
+    static double carry = 0.0;
+    ctx.f[11] = CarryAlpha(ctx.f[11], carry);
+}
+void AdrenalineBlink(PPCContext& ctx, uint8_t*) {
+    static double carry = 0.0;
+    ctx.f[5] = CarryAlpha(ctx.f[5], carry);
+}
+void BreathBlink(PPCContext& ctx, uint8_t*) {
+    static double carry = 0.0;
+    ctx.f[5] = CarryAlpha(ctx.f[5], carry);
+}
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
