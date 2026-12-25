@@ -32,7 +32,7 @@ constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double second
 
 static float g_frame_ms = 0.0f;  // this frame's whole milliseconds for the menus and the UI
 static double g_game_seconds = 0.0;  // the frame times added up, without pauses
-static uint64_t g_frames = 0;  // frames the timer has stepped
+static uint64_t g_frames = 0;  // frames the timer has stepped, without paused ones
 static double g_ai_carry = 0.0;  // time toward the next AI and physics tick
 static double g_ai_tick = 0.0;  // this frame's AI and physics tick, the time since the last, 0 between ticks
 static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
@@ -80,7 +80,7 @@ PPC_FUNC(GUEST(Timer_Update)) {
     GUEST_ORIG(Timer_Update)(ctx, base);
     double played = GuestDouble(SYM_Timer + kTimerGame) - game;
     g_game_seconds += played;
-    g_frames++;
+    if (played > 0.0) g_frames++;
     static double carry = 0.0;
     double ms = fcip::FrameTime() * 1000.0 + carry;
     double whole = std::floor(ms);
@@ -211,7 +211,7 @@ void ScaleEmitterCount(PPCContext& ctx, uint8_t*) {
     double frame = ctx.f[1];
     uint32_t emitter = uint32_t(ctx.r[3]);
     EmitterSpawns& spawns = g_spawns[emitter];
-    bool streaming = spawns.frame != 0 && spawns.frame + 1 == g_frames;
+    bool streaming = spawns.frame != 0 && g_frames - spawns.frame <= 1;
     spawns.frame = g_frames;
     if (!streaming) {
         spawns.carry = 0.0;
@@ -884,18 +884,20 @@ static uint32_t FindEntity(PPCContext& ctx, uint32_t id) {
     return uint32_t(CallGuest(ctx, SYM_EntitySystem_GetEntity, {R32(SYM_EntitySystem_pointer), id}));
 }
 
+static Angles BlendAngles(const Angles& from, const Angles& to, float t) {
+    Angles angles;
+    for (int i = 0; i < 3; i++) angles.value[i] = from.value[i] + Turn(from.value[i], to.value[i]) * t;
+    return angles;
+}
+
 // the gunner turns with it, as its script places it only after the characters' updates
 static void ShowGun(PPCContext& ctx, uint32_t entity, Gun& gun, float t) {
     float yaw = gun.shown.value[2];
-    Angles angles;
-    for (int i = 0; i < 3; i++) {
-        angles.value[i] = gun.from.value[i] + Turn(gun.from.value[i], gun.to.value[i]) * t;
-    }
-    SetAngles(ctx, entity, angles);
+    SetAngles(ctx, entity, BlendAngles(gun.from, gun.to, t));
     gun.shown = ReadAngles(entity);
     uint32_t gunner = FindEntity(ctx, gun.gunner);
     if (!gunner) return;
-    angles = ReadAngles(gunner);
+    Angles angles = ReadAngles(gunner);
     angles.value[2] += Turn(yaw, gun.shown.value[2]);
     SetAngles(ctx, gunner, angles);
 }
@@ -920,6 +922,46 @@ static void ForGuns(PPCContext& ctx, Visit visit) {
     }
 }
 
+// Turning characters
+
+// The angles a character is drawn at are only set on the ticks, so it turned in 30 fps steps. They now show blended
+// between the last two.
+
+constexpr uint32_t kPlayerDrawAngles = 0x450;  // CPlayer: in degrees
+
+struct DrawnTurn {
+    Angles from;
+    Angles to;
+    uint64_t seen = 0;  // the frame it last showed
+};
+
+static std::unordered_map<uint32_t, DrawnTurn> g_turns;  // by CPlayer
+
+static void SetDrawnAngles(uint32_t player, const Angles& angles) {
+    for (int i = 0; i < 3; i++) WF(player + kPlayerDrawAngles + i * 4, angles.value[i]);
+}
+
+// the true angles back before a tick, which doesn't always set them
+static void RestoreTurn(uint32_t player) {
+    auto turn = g_turns.find(player);
+    if (turn != g_turns.end()) SetDrawnAngles(player, turn->second.to);
+}
+
+static void ShowTurn(uint32_t player, bool ticked) {
+    uint32_t at = player + kPlayerDrawAngles;
+    Angles now{GF(at), GF(at + 4), GF(at + 8)};
+    DrawnTurn& turn = g_turns[player];
+    if (g_frames - turn.seen > 1) {
+        turn.from = now;
+        turn.to = now;
+    } else if (ticked) {
+        turn.from = turn.to;
+        turn.to = now;
+    }
+    turn.seen = g_frames;
+    SetDrawnAngles(player, BlendAngles(turn.from, turn.to, AiTickPart()));
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(AISystem_Update));
 
 PPC_FUNC(GUEST(AISystem_Update)) {
@@ -927,6 +969,7 @@ PPC_FUNC(GUEST(AISystem_Update)) {
         ForGuns(ctx, [&](uint32_t entity, Gun& gun) { ShowGun(ctx, entity, gun, AiTickPart()); });
         return;
     }
+    std::erase_if(g_turns, [](const auto& entry) { return g_frames - entry.second.seen > 1; });
     ForGuns(ctx, [&](uint32_t entity, Gun& gun) { ShowGun(ctx, entity, gun, 1.0f); });
     OnAiTick([&] { GUEST_ORIG(AISystem_Update)(ctx, base); });
     for (auto& [id, gun] : g_guns) {
@@ -939,6 +982,12 @@ PPC_FUNC(GUEST(AISystem_Update)) {
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(AIPlayer_Update));
+
+// gunners and riders, whose drawn angles are set every frame
+static bool Posed(uint32_t player) {
+    uint32_t entity = R32(player + kPlayerEntity);
+    return entity && (R32(player + kPlayerGun) || R32(player + kPlayerHeldGun) || Bound(entity));
+}
 
 static void PoseGunner(PPCContext& ctx, uint32_t player) {
     CallGuest(ctx, SYM_Player_SetDrawAngles, {player});
@@ -970,11 +1019,19 @@ PPC_FUNC(GUEST(AIPlayer_Update)) {
     uint32_t player = uint32_t(ctx.r[3]);
     ListLivingBody(PlayerPhysics(player));
     uint32_t gun_id = R32(player + kPlayerGun);
-    if (g_ai_tick > 0.0) return TickAiPlayer(ctx, base, player, gun_id);
+    if (g_ai_tick > 0.0) {
+        RestoreTurn(player);
+        TickAiPlayer(ctx, base, player, gun_id);
+        if (!Posed(player)) ShowTurn(player, true);
+        return;
+    }
     auto gun = g_guns.find(gun_id);
     if (gun != g_guns.end()) gun->second.seen = g_frames;
-    uint32_t entity = R32(player + kPlayerEntity);
-    if (entity && (gun_id || R32(player + kPlayerHeldGun) || Bound(entity))) PoseGunner(ctx, player);
+    if (Posed(player)) {
+        PoseGunner(ctx, player);
+    } else {
+        ShowTurn(player, false);
+    }
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(LivingEntity_StartStep));
