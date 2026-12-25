@@ -557,6 +557,11 @@ call = "BoatSprayTime"
 at = 0x82133A84
 call = "BoatSprayTime"
 
+[[hook]]  # f0 = feral vision's strength, the share of the eye adaptation's brightness kept
+at = 0x8215C13C
+call = "FeralBrightnessKept"
+regs = ["f0"]
+
 [[hook]]  # f0 = the end of match view's angle, before it turns a degree
 at = 0x8224D200
 call = "CirclingView"

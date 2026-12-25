@@ -400,6 +400,14 @@ void NetPositionKept(PPCContext& ctx, uint8_t*) { ctx.f[31] = float(std::pow(ctx
 // f12 = 0.3 just loaded, the share turned
 void NetTurnShare(PPCContext& ctx, uint8_t*) { ctx.f[12] = FrameShare(ctx.f[12]); }
 
+// Feral vision's brightness
+
+// Feral vision pulls the eye adaptation's brightness back to normal each update, keeping a share as strong as itself.
+// At high frame rates it snapped back as the vision faded. The share now follows the frame time.
+
+// f0 = the share kept
+void FeralBrightnessKept(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(std::pow(ctx.f[0], ConsoleFrames())); }
+
 // End of match view
 
 // Once a multiplayer match ends the view circles the map a degree each update. It now follows the frame time.
