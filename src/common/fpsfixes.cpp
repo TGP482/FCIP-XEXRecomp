@@ -33,6 +33,7 @@ constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double second
 
 static float g_frame_ms = 0.0f;  // this frame's whole milliseconds for the menus and the UI
 static double g_game_seconds = 0.0;  // the frame times added up, without pauses
+static double g_frame_seconds = 0.0;  // the frame's share of it, which the AI's ticks don't change
 static uint64_t g_frames = 0;  // frames the timer has stepped, without paused ones
 static double g_ai_carry = 0.0;  // time toward the next AI and physics tick
 static double g_ai_tick = 0.0;  // this frame's AI and physics tick, the time since the last, 0 between ticks
@@ -83,6 +84,7 @@ PPC_FUNC(GUEST(Timer_Update)) {
     GUEST_ORIG(Timer_Update)(ctx, base);
     double played = GuestDouble(SYM_Timer + kTimerGame) - game;
     g_game_seconds += played;
+    g_frame_seconds = played;
     if (played > 0.0) g_frames++;
     static double carry = 0.0;
     double ms = fcip::FrameTime() * 1000.0 + carry;
@@ -1083,6 +1085,51 @@ PPC_FUNC(GUEST(Vehicle_EngineRevs)) {
     if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(Vehicle_EngineRevs)(ctx, base); });
 }
 
+// Muzzle flash light
+
+// A shot's light is drawn for a single frame, 33 ms on the console, so at high frame rates gunfire hardly lit its
+// surroundings. It now stays for exactly a console frame, its last frame dimmed to the part that is left.
+
+constexpr uint32_t kPlayerMuzzleLit = 0x484;    // CPlayer: set by a shot, cleared by its next update
+constexpr uint32_t kPlayerMuzzleLight = 0x488;  // CPlayer: the light
+constexpr uint32_t kEngineLights = 0x370;       // C3DEngine: the lights of the frame to draw next
+constexpr uint32_t kLightStrength = 0x58;
+constexpr uint32_t kLightPosition = 0x88;
+constexpr uint32_t kLightAngles = 0xA0;
+
+struct MuzzleLight {
+    double until;  // game seconds
+    float strength;
+};
+
+static std::unordered_map<uint32_t, MuzzleLight> g_muzzle_lights;  // by CPlayer
+
+// once a frame, without a new shot
+static void KeepMuzzleLight(PPCContext& ctx, uint32_t player) {
+    auto lit = g_muzzle_lights.find(player);
+    if (lit == g_muzzle_lights.end()) return;
+    uint32_t light = R32(player + kPlayerMuzzleLight);
+    double left = lit->second.until - g_game_seconds;
+    if (!light || left <= 0.0) {
+        g_muzzle_lights.erase(lit);
+        return;
+    }
+    WF(light + kLightStrength, lit->second.strength * float(std::min(left / g_frame_seconds, 1.0)));
+    uint32_t lights = R32(R32(SYM_C3DEngine_pointer) + kEngineLights);
+    CallGuest(ctx, SYM_Lights_Add, {lights, light, light + kLightPosition, light + kLightAngles});
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(AnyPlayer_Update));
+
+// (player) fires its shots too
+PPC_FUNC(GUEST(AnyPlayer_Update)) {
+    uint32_t player = uint32_t(ctx.r[3]);
+    GUEST_ORIG(AnyPlayer_Update)(ctx, base);
+    uint32_t light = R32(player + kPlayerMuzzleLight);
+    if (!light || !R8(player + kPlayerMuzzleLit)) return KeepMuzzleLight(ctx, player);
+    g_muzzle_lights[player] = {g_game_seconds + fcip::kConsoleFrame, GF(light + kLightStrength)};
+}
+
 // AI ticks
 
 // The AI system fully updates a quarter of its AI objects each call, and the AI characters' updates and scripts count
@@ -1542,6 +1589,7 @@ PPC_FUNC(GUEST(AIPlayer_Update)) {
     auto gun = g_guns.find(gun_id);
     if (gun != g_guns.end()) gun->second.seen = g_frames;
     ShowBodyTurns(ctx, R32(player + kPlayerEntity));
+    KeepMuzzleLight(ctx, player);
     if (Posed(player)) {
         PoseGunner(ctx, player);
     } else {

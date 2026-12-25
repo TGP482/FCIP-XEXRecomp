@@ -207,6 +207,12 @@ Player_SetDrawAngles = 0x82144550
 # CryGame: pins a gunner's hands to its mounted gun for the next draw, (player)
 Player_PlaceHands = 0x82149C90
 
+# CryGame: the update every player shares, the local one's each frame and an AI's each tick, (player)
+AnyPlayer_Update = 0x82140A90
+
+# Cry3DEngine: adds a light to the frame to draw next, (lights, light, position, angles)
+Lights_Add = 0x823E9C18
+
 # CryGame: splashes a rain drop on the player's gun or arms, (player)
 Player_RainSplash = 0x8216B550
 
