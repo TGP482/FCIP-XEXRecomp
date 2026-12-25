@@ -298,9 +298,14 @@ void WaterBobPitch(PPCContext& ctx, uint8_t*) { ctx.f[kBobPitch] = float(ctx.f[k
 
 // before the roll adds p_waterbob_roll's swing and scales it by depth
 void WaterBobRoll(PPCContext& ctx, uint8_t*) {
+    double depth = ctx.f[kBobDepth];
     double frames = ConsoleFrames();
-    ctx.f[kBobRoll] = float(ctx.f[kBobRoll] * frames);
-    ctx.f[kBobDepth] = float(std::pow(ctx.f[kBobDepth], frames));
+    double kept = std::pow(depth, frames);
+    double swing = frames;
+    // the swing that settles at the same roll as the console's pull back
+    if (depth > 0.001 && depth < 1.0) swing = depth * (1.0 - kept) / ((1.0 - depth) * kept);
+    ctx.f[kBobRoll] = float(ctx.f[kBobRoll] * swing);
+    ctx.f[kBobDepth] = float(kept);
 }
 
 // Swimming up
