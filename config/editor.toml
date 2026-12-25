@@ -549,6 +549,14 @@ at = 0x8220E710
 call = "FishDart"
 regs = ["f0"]
 
+[[hook]]  # before an entity's client OnUpdate, once its server one ran
+at = 0x82133B60
+call = "BoatSprayTime"
+
+[[hook]]  # the same with a script object
+at = 0x82133A84
+call = "BoatSprayTime"
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x823344C8
 call = "IndependentStep"

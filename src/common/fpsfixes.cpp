@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -1075,17 +1076,38 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdate));
 PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdateWith));
 PPC_EXTERN_FUNC(GUEST_ORIG(Entity_CallScript));
 
-// (entity, OnUpdate, f1 frame time)
-PPC_FUNC(GUEST(Entity_ScriptUpdate)) {
-    if (!TickedScript(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdate)(ctx, base);
-    OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdate));
+// A rocket's or mortar shell's OnUpdate puffs smoke up to twice as often at high frame rates, so it now sees the ticks'
+// time. A boat's divides the speed it lost over 30 ms by _frametime for its front spray, which came out several times
+// too big, so it now sees a console frame there.
+
+// ids in the game's Projectiles table and ClassRegistry.lua
+constexpr uint16_t kSmokeTrails[] = {55, 56};    // Rocket, MortarShell
+constexpr uint16_t kBoats[] = {87, 90, 93, 94};  // JetSki, Boat, Zodiac, Sampan
+
+static bool OfClass(uint32_t entity, std::span<const uint16_t> classes) {
+    return std::ranges::find(classes, R16(entity + kEntityClass)) != classes.end();
 }
 
-// (entity, OnUpdate, f1 frame time, script object)
-PPC_FUNC(GUEST(Entity_ScriptUpdateWith)) {
-    if (!TickedScript(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdateWith)(ctx, base);
-    OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdateWith));
+// the entity, between its server OnUpdate and its client one, which sprays
+void BoatSprayTime(PPCContext& ctx, uint8_t*) {
+    uint32_t entity = uint32_t(ctx.r[kEditor ? 31 : 29]);
+    if (OfClass(entity, kBoats)) SetScriptFrameTime(ctx, std::max(fcip::FrameTime(), fcip::kConsoleFrame));
 }
+
+static void UpdateScript(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
+    uint32_t entity = uint32_t(ctx.r[3]);
+    if (TickedScript(entity)) return OnScriptTick(ctx, base, script_call);
+    bool boat = OfClass(entity, kBoats);
+    if (OfClass(entity, kSmokeTrails)) ctx.f[1] = g_ai_tick;
+    script_call(ctx, base);
+    if (boat) SetScriptFrameTime(ctx, fcip::FrameTime());
+}
+
+// (entity, OnUpdate, f1 frame time)
+PPC_FUNC(GUEST(Entity_ScriptUpdate)) { UpdateScript(ctx, base, GUEST_ORIG(Entity_ScriptUpdate)); }
+
+// (entity, OnUpdate, f1 frame time, script object)
+PPC_FUNC(GUEST(Entity_ScriptUpdateWith)) { UpdateScript(ctx, base, GUEST_ORIG(Entity_ScriptUpdateWith)); }
 
 // Script timers
 
