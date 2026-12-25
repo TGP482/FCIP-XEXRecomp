@@ -33,8 +33,8 @@ constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double second
 static float g_frame_ms = 0.0f;  // this frame's whole milliseconds for the menus and the UI
 static double g_game_seconds = 0.0;  // the frame times added up, without pauses
 static uint64_t g_frames = 0;  // frames the timer has stepped
-static double g_ai_carry = 0.0;  // time toward the next AI tick
-static double g_ai_tick = 0.0;  // this frame's AI tick, the time since the last, 0 between ticks
+static double g_ai_carry = 0.0;  // time toward the next AI and physics tick
+static double g_ai_tick = 0.0;  // this frame's AI and physics tick, the time since the last, 0 between ticks
 static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
 
 static double GuestDouble(uint32_t va) {
@@ -313,22 +313,21 @@ PPC_FUNC(GUEST(VirtualKeyboard_Update)) {
 // The physics world steps its rigid bodies, vehicles and ragdolls once a frame, cut into steps no longer than each
 // body's max_time_step. Their waking and sleeping was tuned to the console's 30 fps frames, so at high frame rates a
 // body that a small impulse woke fell asleep again before it got going, and River's guard towers stayed up. Those
-// bodies now step on 30 fps ticks through the world's own time granularity. A tick a body can't finish in whole
-// steps leaves time over, which the next tick owes and which the engine shows by pushing the pose ahead along the
-// velocity. Frames between ticks keep that time owed, and while they run each body is shown blended from its last
-// three ticks at the times they reached, with the time over kept aside so the pose isn't pushed ahead as well. The
-// last tick falls short of its time by up to a step, so bodies that leave time over are shown a step late: running on
-// past the last tick missed the turn that came next and snapped back at every tick. The last tick's pose and time over
-// are put back before the world steps again. A body the game moves itself shows as moved. Living entities and the
-// independent list (particles, ropes, cloth) still step every frame.
+// bodies now step through the world's own time granularity on the same 30 fps ticks as the AI and the player, which the
+// console stepped in one frame. A tick a body can't finish in whole steps leaves time over, which the next tick owes
+// and which the engine shows by pushing the pose ahead along the velocity. Frames between ticks keep that time owed,
+// and while they run each body is shown blended from its last three ticks at the times they reached, with the time over
+// kept aside so the pose isn't pushed ahead as well. The last tick falls short of its time by up to a step, so bodies
+// that leave time over are shown a step late: running on past the last tick missed the turn that came next and snapped
+// back at every tick. The last tick's pose and time over are put back before the world steps again. A body the game
+// moves itself shows as moved. The independent list (particles, ropes, cloth) still steps every frame.
 // The engine rebuilds a vehicle's wheel parts from each wheel's suspension length, spin and steering whenever the game
 // sends a drive action, which a driver does every frame, so blended parts went back to the last tick's. The wheels'
 // length and spin are blended instead and the parts rebuilt from them.
 
-// CPhysicalWorld: time granularity, its carry and tick count, the active rigid list
+// CPhysicalWorld: time granularity and its carry, the active rigid list
 constexpr uint32_t kWorldGranularity = 0x3C;
 constexpr uint32_t kWorldCarry = 0x20C;
-constexpr uint32_t kWorldTicks = 0x210;
 constexpr uint32_t kWorldRigid = 0x1CC;
 // CPhysicalEntity: orientation (x, y, z, w), next in its list, parts, part count and position
 constexpr uint32_t kEntityRotation = 0x68;
@@ -376,6 +375,7 @@ struct Sample {
     Body body;
     Wheels wheels;
     float time_over;
+    float tick_at;  // when its tick ended, on the clock ShowTicked's since is on
 };
 
 struct TickedBody {
@@ -499,19 +499,27 @@ static void RestoreTicked(PPCContext& ctx, uint32_t world) {
     });
 }
 
+// tick is the time the world stepped, more than one console frame below 30 fps
 static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
-                                                           const std::unordered_map<uint32_t, Sample>& before) {
+                                                           const std::unordered_map<uint32_t, Sample>& before,
+                                                           float tick) {
     std::unordered_map<uint32_t, TickedBody> ticked;
     ForTickedEntities(world, [&](uint32_t entity) {
         auto found = before.find(entity);
         if (found == before.end()) return;
-        const Sample& start = found->second;
-        Sample after{ReadBody(entity), ReadWheels(entity), 0.0f};
+        Sample start = found->second;
+        start.tick_at = kTick - tick;
+        Sample after{ReadBody(entity), ReadWheels(entity), 0.0f, kTick};
         auto last = g_ticked.find(entity);
         bool known = last != g_ticked.end();
         bool moved = known && start.body[0] != last->second.after.body[0];
         bool follows = known && !moved && !last->second.moved && last->second.before.body.size() == after.body.size();
-        ticked[entity] = TickedBody{follows ? last->second.before : start, start, after, {}, {}, {}, moved};
+        Sample older = start;
+        if (follows) {
+            older = last->second.before;
+            older.tick_at -= tick;
+        }
+        ticked[entity] = TickedBody{older, start, after, {}, {}, {}, moved};
     });
     return ticked;
 }
@@ -523,21 +531,21 @@ static void HideTimeOver(uint32_t world) {
     });
 }
 
-// since is how long after the earlier tick the frame is shown; each tick's pose is short of it by its time over
+// the time a sample's pose reached, short of its tick by its time over
+static float ReachedAt(const Sample& sample) { return sample.tick_at - sample.time_over; }
+
+// since is how long ago the last tick was; the frame is shown a console frame late, so that tick ends at kTick
 static void ShowTicked(PPCContext& ctx, uint32_t world, float since) {
     ForBlended(world, [&ctx, since](uint32_t entity, TickedBody& body) {
         Body now = ReadBody(entity);
         if (now.size() != body.after.body.size() || body.before.body.size() != body.after.body.size()) return;
         float step = GF(entity + kEntityMaxStep);
         float shown_at = step < kTick ? since - step : since;  // a step as long as the tick leaves no time over
-        float before_at = -body.before.time_over;
-        bool late = shown_at >= before_at;
+        bool late = shown_at >= ReachedAt(body.before);
         const Sample& from = late ? body.before : body.older;
         const Sample& to = late ? body.after : body.before;
-        float from_at = late ? before_at : -kTick - body.older.time_over;
-        float to_at = late ? kTick - body.after.time_over : before_at;
-        float span = to_at - from_at;
-        float t = span > 0.0f ? std::clamp((shown_at - from_at) / span, 0.0f, 1.0f) : 1.0f;
+        float span = ReachedAt(to) - ReachedAt(from);
+        float t = span > 0.0f ? std::clamp((shown_at - ReachedAt(from)) / span, 0.0f, 1.0f) : 1.0f;
         size_t wheels = body.after.wheels.size();
         body.shown.resize(now.size());
         body.blended.assign(now.size(), false);
@@ -659,23 +667,16 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     ListLivingBody(PlayerPhysics(fcip::LocalPlayer()));
     RestoreLivingBodies(world);
     WF(world + kWorldGranularity, kTick);
+    WF(world + kWorldCarry, float(g_ai_tick - frame_time));  // the world adds the frame time and rounds to ticks
     std::unordered_map<uint32_t, Sample> before;
     ForTickedEntities(world, [&before](uint32_t entity) {
-        before[entity] = Sample{ReadBody(entity), ReadWheels(entity), GF(entity + kEntityTimeOver)};
+        before[entity] = Sample{ReadBody(entity), ReadWheels(entity), GF(entity + kEntityTimeOver), 0.0f};
     });
-    uint32_t ticks = R32(world + kWorldTicks);
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
-    uint32_t stepped = R32(world + kWorldTicks) - ticks;
     ShowLivingBodies(world, g_ai_tick > 0.0);
-    if (stepped > 1) {
-        g_ticked.clear();  // below 30 fps the last tick shows as is
-        return;
-    }
-    if (stepped == 1) g_ticked = TickBodies(world, before);
+    if (g_ai_tick > 0.0) g_ticked = TickBodies(world, before, float(g_ai_tick));
     HideTimeOver(world);
-    // the carry runs from minus half a tick to half a tick after each tick
-    float since = std::clamp(GF(world + kWorldCarry) / kTick + 0.5f, 0.0f, 1.0f) * kTick;
-    ShowTicked(ctx, world, since);
+    ShowTicked(ctx, world, float(g_ai_carry));
 }
 
 // Boats
