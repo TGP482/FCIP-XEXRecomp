@@ -9,6 +9,7 @@
 
 #include "common/input.h"
 #include "common/keys.h"
+#include "common/subtitles.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 
@@ -302,6 +303,69 @@ void WithKeys(PPCContext& ctx, uint8_t* base, PPCFunc& original) {
     W32(top_slot, top);
 }
 
+// Reads an Xbox 360 std::wstring (UTF-16BE) into ASCII if all characters are in [0x00..0x7F].
+std::string ReadWideAscii(uint32_t wstr) {
+    if (wstr < 0x10000u) return {};
+    uint32_t length = R32(wstr + kStringLength);
+    uint32_t data = TextData(wstr);
+    if (!length || length > 128u || data < 0x10000u) return {};
+    std::string out(length, '\0');
+    for (uint32_t i = 0; i < length; i++) {
+        uint16_t ch = R16(data + i * 2u);
+        if (ch >= 0x80u) return {};
+        out[i] = char(ch);
+    }
+    return out;
+}
+
+bool ParseDecimalId(std::string_view s, uint32_t& out_id) {
+    if (s.empty() || s.size() > 10) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10u + uint64_t(c - '0');
+    }
+    if (v == 0 || v > 0xFFFFFFFFull) return false;
+    out_id = uint32_t(v);
+    return true;
+}
+
+void WriteSubtitleSentinel(uint32_t out_wstring, uint32_t wave_id) {
+    if (out_wstring < 0x10000u) return;
+    uint32_t length = R32(out_wstring + kStringLength);
+    uint32_t cap = R32(out_wstring + kStringCapacity);
+    uint32_t data = TextData(out_wstring);
+    if (!length || cap < fcip::subtitles::kSentinelLength || data < 0x10000u) return;
+    char16_t sentinel[fcip::subtitles::kSentinelLength];
+    fcip::subtitles::EncodeSentinel(wave_id, sentinel);
+    for (uint32_t i = 0; i < fcip::subtitles::kSentinelLength; i++) {
+        W16(data + i * 2u, uint16_t(sentinel[i]));
+    }
+    W16(data + fcip::subtitles::kSentinelLength * 2u, 0);
+    W32(out_wstring + kStringLength, fcip::subtitles::kSentinelLength);
+}
+
+bool InterceptSubtitle(PPCContext& ctx, bool draw) {
+    uint32_t elem = uint32_t(ctx.r[3]);
+    uint32_t stack = R32(SYM_UISystem_pointer);
+    if (elem < 0x10000u || stack < 0x10000u) return false;
+    uint32_t top_slot = stack + 4u * (R8(stack) + 1u);
+    uint32_t top = R32(top_slot);
+    uint32_t str = top >= 0x10000u ? top : elem + kElemText;
+    uint32_t length = R32(str + kStringLength);
+    if (length != fcip::subtitles::kSentinelLength) return false;
+    uint32_t data = TextData(str);
+    if (data < 0x10000u) return false;
+    char16_t units[fcip::subtitles::kSentinelLength];
+    for (uint32_t i = 0; i < fcip::subtitles::kSentinelLength; i++) {
+        units[i] = char16_t(R16(data + i * 2u));
+    }
+    uint32_t wave_id = 0;
+    if (!fcip::subtitles::DecodeSentinel(units, length, wave_id)) return false;
+    if (draw) fcip::subtitles::NoteDrawn(wave_id, 255);
+    return true;
+}
+
 }  // namespace
 
 PPC_EXTERN_FUNC(GUEST_ORIG(UIText_Draw));
@@ -310,18 +374,36 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Localise_ByCrc));
 PPC_EXTERN_FUNC(GUEST_ORIG(Localise_ByName));
 
 // text element draw (vtable +8) and measure (vtable +0x54), r3 the element
-PPC_FUNC(GUEST(UIText_Draw)) { WithKeys(ctx, base, GUEST_ORIG(UIText_Draw)); }
+PPC_FUNC(GUEST(UIText_Draw)) {
+    if (InterceptSubtitle(ctx, true)) return;
+    WithKeys(ctx, base, GUEST_ORIG(UIText_Draw));
+}
 PPC_FUNC(GUEST(UIText_Measure)) { WithKeys(ctx, base, GUEST_ORIG(UIText_Measure)); }
 
 // string table lookups by crc and by name, both return a wstring copy in r3
 PPC_FUNC(GUEST(Localise_ByCrc)) {
     uint32_t out = uint32_t(ctx.r[3]);
+    uint32_t key_crc = uint32_t(ctx.r[6]);
     GUEST_ORIG(Localise_ByCrc)(ctx, base);
+    if (fcip::subtitles::RussianActive()) {
+        if (uint32_t wave_id = fcip::subtitles::FindIdByKeyCrc(key_crc)) {
+            WriteSubtitleSentinel(out, wave_id);
+            return;
+        }
+    }
     ToPc(out);
 }
 
 PPC_FUNC(GUEST(Localise_ByName)) {
     uint32_t out = uint32_t(ctx.r[3]);
+    std::string key = ReadWideAscii(uint32_t(ctx.r[6]));
     GUEST_ORIG(Localise_ByName)(ctx, base);
+    if (fcip::subtitles::RussianActive()) {
+        uint32_t wave_id = 0;
+        if (ParseDecimalId(key, wave_id) && fcip::subtitles::FindById(wave_id)) {
+            WriteSubtitleSentinel(out, wave_id);
+            return;
+        }
+    }
     ToPc(out);
 }

@@ -43,6 +43,7 @@
 #include "core/diag.h"
 #include "common/aspect.h"
 #include "common/settings.h"
+#include "common/subtitles.h"
 #include "core/log.h"
 #include "d3d/cas_shader.h"
 #include "d3d/pass_hlsl.h"
@@ -1863,6 +1864,7 @@ bool VulkanBackend::InitUi() {
     // the overlay draws into kSwapFormat whatever the swap chain's
     ii.PipelineRenderingCreateInfo.pColorAttachmentFormats = &kSwapFormat;
     std::lock_guard lock(app::UiLock());
+    fcip::subtitles::InitFonts();
     if (!ImGui_ImplVulkan_LoadFunctions(UiFunction, this) || !ImGui_ImplVulkan_Init(&ii)) {
         LOGE("Vulkan: the overlay could not be set up");
         return false;

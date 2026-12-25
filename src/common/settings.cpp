@@ -153,6 +153,7 @@ void LoadSettings(const void* table) {
     s.aim_acceleration = t["aim_acceleration"].value_or(s.aim_acceleration);
     s.vibration_strength = std::clamp(t["vibration_strength"].value_or(s.vibration_strength), 10u, 200u);
     s.skip_intros = t["skip_intros"].value_or(s.skip_intros);
+    s.subtitle_language = std::min(t["subtitle_language"].value_or(s.subtitle_language), uint32_t(kSubtitlesRussian));
     s.gyro.enabled = t["gyro_aiming"].value_or(s.gyro.enabled);
     s.gyro.sensitivity = std::clamp(t["gyro_sensitivity"].value_or(s.gyro.sensitivity), 0.1f, 5.0f);
     s.gyro.axis = std::min(t["gyro_axis"].value_or(s.gyro.axis), uint32_t(gyro::kWorld));
@@ -212,6 +213,7 @@ void SaveSettings(void* table) {
     t.insert_or_assign("aim_acceleration", s.aim_acceleration);
     t.insert_or_assign("vibration_strength", int64_t(s.vibration_strength));
     t.insert_or_assign("skip_intros", s.skip_intros);
+    t.insert_or_assign("subtitle_language", int64_t(s.subtitle_language));
     t.insert_or_assign("gyro_aiming", s.gyro.enabled);
     t.insert_or_assign("gyro_sensitivity", double(s.gyro.sensitivity));
     t.insert_or_assign("gyro_axis", int64_t(s.gyro.axis));

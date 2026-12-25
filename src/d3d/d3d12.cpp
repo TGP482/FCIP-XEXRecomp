@@ -35,6 +35,7 @@
 #include "common/menu.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
+#include "common/subtitles.h"
 #include "d3d/fsr.h"
 #include "d3d/motion.h"
 #include "d3d/occlusion.h"
@@ -1433,6 +1434,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (dev5_) CreateDividePipeline();
     CreateFrames();
     LoadPipelineCache();
+    fcip::subtitles::InitFonts();
     ImGui_ImplDX12_Init(dev_.Get(), kFrames, kSwapFormat, ui_heap_.Get(),
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
     scale_ = BaseScale();
