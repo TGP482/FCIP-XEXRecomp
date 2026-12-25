@@ -608,6 +608,8 @@ struct LivingBody {
     Position shown;
     Position truth;  // as the last tick left it, not eased
     Ease ease;       // the easing after the last tick
+    Position walked{};           // its animation's movement since the last tick
+    float walked_seconds = 0.0f;
     uint64_t seen = 0;
     bool placed = false;
 };
@@ -705,10 +707,36 @@ static void ShowLivingBodies(PPCContext& ctx, uint32_t world, bool ticked) {
             body.truth = ReadPosition(entity);
             body.from = body.to;
             body.to = EasedPosition(ctx, entity, body.ease);
+            body.walked = {};
+            body.walked_seconds = 0.0f;
         }
         for (int i = 0; i < 3; i++) body.shown[i] = body.from[i] + (body.to[i] - body.from[i]) * t;
         WritePosition(entity, body.shown);
     });
+}
+
+// Every frame a character's animation asks its body for that frame's speed, and a tick only used the last one. The body
+// is now asked for the average speed since the last tick.
+
+// the entity update's stack: the speed it asks for and the seconds it was measured over
+constexpr uint32_t kStackWalkSpeed = 0x54;
+constexpr uint32_t kStackWalkSeconds = 0x74;
+
+// r1 the stack, r29 the body, before it is asked
+void WalkSpeed(PPCContext& ctx, uint8_t*) {
+    auto found = g_living_bodies.find(uint32_t(ctx.r[29]));
+    if (found == g_living_bodies.end()) return;
+    LivingBody& body = found->second;
+    uint32_t stack = uint32_t(ctx.r[1]);
+    float seconds = GF(stack + kStackWalkSeconds);
+    if (seconds <= 0.0f) return;
+    Position speed = ReadFloats<3>(stack + kStackWalkSpeed);
+    body.walked_seconds += seconds;
+    for (int i = 0; i < 3; i++) {
+        body.walked[i] += speed[i] * seconds;
+        speed[i] = body.walked[i] / body.walked_seconds;
+    }
+    WriteFloats(stack + kStackWalkSpeed, speed);
 }
 
 // f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps

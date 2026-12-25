@@ -563,6 +563,11 @@ at = 0x820B42E0
 call = "AiScriptTime"
 regs = ["f1", "r31"]
 
+[[hook]]  # r1 the stack holding the speed an animation asks for, r29 the body, before it is asked
+at = 0x820B4614
+call = "WalkSpeed"
+regs = ["r1", "r29"]
+
 # instruction hooks, defined in src/common/screen_quads.cpp
 [[hook]]  # the full screen quad's draw (EDRAM restore, fades): r6 its vertices, r23 set when it copies a texture
 at = 0x823AE5EC
