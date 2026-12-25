@@ -248,6 +248,9 @@ Boat_WaterStep = 0x821E64E8
 # CryGame: a vehicle's engine revs and gear for its sound, once a frame, (vehicle)
 Vehicle_EngineRevs = 0x821EA460
 
+# CryGame: a gunship's AI flies it, once an AI update, (pilot, goal)
+Gunship_Fly = 0x821EDCE0
+
 # CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
 WheeledVehicle_PlaceWheels = 0x8255B380
 

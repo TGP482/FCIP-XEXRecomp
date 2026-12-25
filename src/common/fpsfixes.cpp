@@ -449,6 +449,7 @@ struct TickedBody {
     Wheels shown_wheels;
     std::vector<bool> blended;  // per pose, whether shown is ours; the game may set a part itself
     bool moved;                 // the game moved it since the last tick
+    bool turned = false;        // its pilot turns it on the ticks
 };
 
 static std::unordered_map<uint32_t, TickedBody> g_ticked;
@@ -582,7 +583,7 @@ static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
             older = last->second.before;
             older.tick_at -= tick;
         }
-        ticked[entity] = TickedBody{older, start, after, {}, {}, {}, moved};
+        ticked[entity] = TickedBody{older, start, after, {}, {}, {}, moved, known && last->second.turned};
     });
     return ticked;
 }
@@ -597,24 +598,48 @@ static void HideTimeOver(uint32_t world) {
 // the time a sample's pose reached, short of its tick by its time over
 static float ReachedAt(const Sample& sample) { return sample.tick_at - sample.time_over; }
 
+// the two samples a body shows between
+struct Between {
+    const Sample& from;
+    const Sample& to;
+    float span;  // seconds
+    float part;
+};
+
 // since is how long ago the last tick was; the frame is shown a console frame late, so that tick ends at kTick
+static Between ShownBetween(uint32_t entity, const TickedBody& body, float since) {
+    float step = GF(entity + kEntityMaxStep);
+    float shown_at = step < kTick ? since - step : since;  // a step as long as the tick leaves no time over
+    bool late = shown_at >= ReachedAt(body.before);
+    const Sample& from = late ? body.before : body.older;
+    const Sample& to = late ? body.after : body.before;
+    float span = ReachedAt(to) - ReachedAt(from);
+    float part = span > 0.0f ? std::clamp((shown_at - ReachedAt(from)) / span, 0.0f, 1.0f) : 1.0f;
+    return {from, to, span, part};
+}
+
+// the entity's own pose; a pilot's turn is set at the tick itself, so it blends over the whole tick
+static Pose ShownPose(uint32_t entity, const TickedBody& body, float since) {
+    auto [from, to, span, t] = ShownBetween(entity, body, since);
+    Pose pose = Blend(from.body[0], to.body[0], t);
+    if (!body.turned) return pose;
+    float tick_part = (since - body.before.tick_at) / (body.after.tick_at - body.before.tick_at);
+    Pose turn = Blend(body.before.body[0], body.after.body[0], std::clamp(tick_part, 0.0f, 1.0f));
+    std::memcpy(pose.rotation, turn.rotation, sizeof(pose.rotation));
+    return pose;
+}
+
 static void ShowTicked(PPCContext& ctx, uint32_t world, float since) {
     ForBlended(world, [&ctx, since](uint32_t entity, TickedBody& body) {
         Body now = ReadBody(entity);
         if (now.size() != body.after.body.size() || body.before.body.size() != body.after.body.size()) return;
-        float step = GF(entity + kEntityMaxStep);
-        float shown_at = step < kTick ? since - step : since;  // a step as long as the tick leaves no time over
-        bool late = shown_at >= ReachedAt(body.before);
-        const Sample& from = late ? body.before : body.older;
-        const Sample& to = late ? body.after : body.before;
-        float span = ReachedAt(to) - ReachedAt(from);
-        float t = span > 0.0f ? std::clamp((shown_at - ReachedAt(from)) / span, 0.0f, 1.0f) : 1.0f;
+        auto [from, to, span, t] = ShownBetween(entity, body, since);
         size_t wheels = body.after.wheels.size();
         body.shown.resize(now.size());
         body.blended.assign(now.size(), false);
         for (size_t i = 0; i < now.size() - wheels; i++) {
             if (now[i] != body.after.body[i]) continue;
-            body.shown[i] = Blend(from.body[i], to.body[i], t);
+            body.shown[i] = i == 0 ? ShownPose(entity, body, since) : Blend(from.body[i], to.body[i], t);
             body.blended[i] = true;
             WriteBodyPose(entity, i, body.shown[i]);
         }
@@ -1049,6 +1074,44 @@ static void ForGuns(PPCContext& ctx, Visit visit) {
         if (manned) visit(entity, gun);
         at = manned ? std::next(at) : g_guns.erase(at);
     }
+}
+
+// Gunships
+
+// A gunship's pilot turns it on the AI's ticks, after the physics. That counted as the game moving it, so it flew in
+// 30 fps steps. Its turn is now part of the tick and shows blended, and the pilot steers from where it truly is.
+
+// the pilot: its entity and the angles it last set, in degrees
+constexpr uint32_t kPilotEntity = 0x90;
+constexpr uint32_t kPilotAngles = 0xEC;
+constexpr uint32_t kEntityWorldPosition = 0x368;  // CEntity
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Gunship_Fly));
+
+// (pilot, its goal)
+PPC_FUNC(GUEST(Gunship_Fly)) {
+    uint32_t pilot = uint32_t(ctx.r[3]);
+    uint32_t entity = R32(pilot + kPilotEntity);
+    uint32_t physics = R32(entity + kEntityPhysics);
+    auto found = g_ticked.find(physics);
+    if (found == g_ticked.end()) return GUEST_ORIG(Gunship_Fly)(ctx, base);
+    TickedBody& body = found->second;
+    Pose& truth = body.after.body[0];
+    bool blended = !body.blended.empty() && body.blended[0];
+    if (blended && body.turned) {
+        for (int i = 0; i < 3; i++) WF(entity + kEntityWorldPosition + i * 4, truth.position[i]);
+        WriteFloats(entity + kEntityAngles, ReadFloats<3>(pilot + kPilotAngles));
+    }
+    GUEST_ORIG(Gunship_Fly)(ctx, base);
+    Pose set = ReadPose(physics + kEntityPosition, physics + kEntityRotation);
+    const Pose& shown = blended ? body.shown[0] : truth;
+    if (std::memcmp(set.rotation, shown.rotation, sizeof(set.rotation)) != 0) {
+        std::memcpy(truth.rotation, set.rotation, sizeof(set.rotation));
+    }
+    body.turned = true;
+    if (!blended) return;
+    body.shown[0] = ShownPose(physics, body, float(g_ai_carry));
+    WriteBodyPose(physics, 0, body.shown[0]);
 }
 
 // Turning characters
