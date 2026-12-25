@@ -852,6 +852,18 @@ PPC_FUNC(GUEST(Boat_WaterStep)) {
     WF(vehicle + kBoatSideDrag, side_drag);
 }
 
+// Engine revs
+
+// A vehicle's revs step in whole numbers each update and compare its speed with the last update's, which only changes
+// on the ticks. At high frame rates the steps rounded to nothing and the gears hung. They now run on the 30 fps ticks.
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Vehicle_EngineRevs));
+
+// (vehicle)
+PPC_FUNC(GUEST(Vehicle_EngineRevs)) {
+    if (g_ai_tick > 0.0) OnAiTick([&] { GUEST_ORIG(Vehicle_EngineRevs)(ctx, base); });
+}
+
 // AI ticks
 
 // The AI system fully updates a quarter of its AI objects each call, and the AI characters' updates and scripts count

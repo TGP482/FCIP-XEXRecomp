@@ -245,6 +245,9 @@ RigidEntity_StartStep = 0x825455C0
 # CryGame: a boat's water, before each of its physics steps, (vehicle, f1 step)
 Boat_WaterStep = 0x821E64E8
 
+# CryGame: a vehicle's engine revs and gear for its sound, once a frame, (vehicle)
+Vehicle_EngineRevs = 0x821EA460
+
 # CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
 WheeledVehicle_PlaceWheels = 0x8255B380
 
