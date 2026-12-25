@@ -611,6 +611,7 @@ constexpr uint32_t kLivingEase = 0x77C;
 constexpr uint32_t kLivingEaseLeft = 0x78C;
 constexpr uint32_t kLivingSteppedUp = 0x790;
 constexpr uint64_t kLivingBodyFrames = 2;  // frames a body stays listed after its CPlayer last updated
+constexpr float kSamePosition = 0.0005f;    // metres, past what the entity's own copy of it is off by
 constexpr uint32_t kEntityPhysics = 0x250;  // CEntity
 constexpr uint32_t kPlayerEntity = 0x04;    // CPlayer
 
@@ -698,20 +699,21 @@ static void ForLivingBodies(uint32_t world, Visit visit) {
     }
 }
 
-// true positions back where the blended ones are still shown; a body the game moved itself shows there at once
+// true positions back along the axes still as shown; an axis the game moved the body on shows there at once. Swimming
+// at the surface the game sets the height back every frame, which must not drop the rest of the tick's way forward.
 static void RestoreLivingBodies(uint32_t world) {
     std::erase_if(g_living_bodies, [](const auto& entry) { return g_frames - entry.second.seen > kLivingBodyFrames; });
     ForLivingBodies(world, [](uint32_t entity, LivingBody& body) {
         Position now = ReadPosition(entity);
-        if (body.placed && now == body.shown) {
-            WritePosition(entity, body.truth);
-            return;
+        for (int i = 0; i < 3; i++) {
+            if (body.placed && std::abs(now[i] - body.shown[i]) < kSamePosition) continue;
+            body.from[i] = now[i];
+            body.to[i] = now[i];
+            body.truth[i] = now[i];
+            body.ease = ReadEase(entity);
         }
-        body.from = now;
-        body.to = now;
-        body.truth = now;
-        body.ease = ReadEase(entity);
         body.placed = true;
+        WritePosition(entity, body.truth);
     });
 }
 
