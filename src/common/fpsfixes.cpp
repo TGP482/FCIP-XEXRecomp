@@ -959,9 +959,17 @@ static bool AiCharacterEntity(uint32_t entity) {
     return container && R32(R32(container) + kPlayerUpdate) == SYM_AIPlayer_Update;
 }
 
-// r7 = whether entity scripts update, r31 the entity: an AI character's OnUpdate waits for a tick
+// A damaging cable's OnUpdate spawns its sparks every call, so it runs on the ticks too.
+constexpr uint32_t kEntityClass = 0xB0;
+constexpr uint16_t kDamagingAnimation = 215;  // its id in the game's ClassRegistry.lua
+
+static bool TickedScript(uint32_t entity) {
+    return R16(entity + kEntityClass) == kDamagingAnimation || AiCharacterEntity(entity);
+}
+
+// r7 = whether entity scripts update, r31 the entity: a ticked OnUpdate waits for a tick
 void AiScriptUpdate(PPCContext& ctx, uint8_t*) {
-    if (g_ai_tick == 0.0 && AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.r[7] = 0;
+    if (g_ai_tick == 0.0 && TickedScript(uint32_t(ctx.r[31]))) ctx.r[7] = 0;
 }
 
 // Scripts also read the frame time as _frametime and System:GetFrameTime. An AI character's now see the time since the
@@ -987,13 +995,13 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Entity_CallScript));
 
 // (entity, OnUpdate, f1 frame time)
 PPC_FUNC(GUEST(Entity_ScriptUpdate)) {
-    if (!AiCharacterEntity(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdate)(ctx, base);
+    if (!TickedScript(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdate)(ctx, base);
     OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdate));
 }
 
 // (entity, OnUpdate, f1 frame time, script object)
 PPC_FUNC(GUEST(Entity_ScriptUpdateWith)) {
-    if (!AiCharacterEntity(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdateWith)(ctx, base);
+    if (!TickedScript(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdateWith)(ctx, base);
     OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdateWith));
 }
 
