@@ -841,9 +841,54 @@ void AiScriptUpdate(PPCContext& ctx, uint8_t*) {
     if (g_ai_tick == 0.0 && AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.r[7] = 0;
 }
 
-// f1 = the frame time just read for OnUpdate, r31 the entity
-void AiScriptTime(PPCContext& ctx, uint8_t*) {
-    if (AiCharacterEntity(uint32_t(ctx.r[31]))) ctx.f[1] = g_ai_tick;
+// Scripts also read the frame time as _frametime. An AI character's now see the time since the last tick there too, or
+// its body heat faded too slowly once dead.
+
+static void SetScriptFrameTime(PPCContext& ctx, double seconds) {
+    uint32_t lua = R32(R32(SYM_ScriptSystem_pointer));
+    ctx.f[1] = float(seconds);
+    CallGuest(ctx, SYM_Lua_PushNumber, {lua});
+    CallGuest(ctx, SYM_Lua_SetGlobal, {lua, SYM_ScriptFrameTime_name});
+}
+
+static void OnScriptTick(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
+    SetScriptFrameTime(ctx, g_ai_tick);
+    ctx.f[1] = g_ai_tick;
+    script_call(ctx, base);
+    SetScriptFrameTime(ctx, fcip::FrameTime());
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdate));
+PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdateWith));
+PPC_EXTERN_FUNC(GUEST_ORIG(Entity_CallScript));
+
+// (entity, OnUpdate, f1 frame time)
+PPC_FUNC(GUEST(Entity_ScriptUpdate)) {
+    if (!AiCharacterEntity(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdate)(ctx, base);
+    OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdate));
+}
+
+// (entity, OnUpdate, f1 frame time, script object)
+PPC_FUNC(GUEST(Entity_ScriptUpdateWith)) {
+    if (!AiCharacterEntity(uint32_t(ctx.r[3]))) return GUEST_ORIG(Entity_ScriptUpdateWith)(ctx, base);
+    OnScriptTick(ctx, base, GUEST_ORIG(Entity_ScriptUpdateWith));
+}
+
+// Script timers
+
+// An entity's script timer runs on the first frame past its time, and most set it again when it runs. Drowning takes
+// _frametime's share of the health every 50 ms, which the console's frames made every second one, so at high frame
+// rates the player took far longer to drown. Timers now run on the 30 fps ticks.
+
+constexpr uint32_t kScriptOnTimer = 4;
+
+// an entity's timer just ran out; true leaves it for a later frame
+bool ScriptTimerWaits(PPCContext&, uint8_t*) { return g_ai_tick == 0.0; }
+
+// (entity, event, script object)
+PPC_FUNC(GUEST(Entity_CallScript)) {
+    if (ctx.r[4] != kScriptOnTimer) return GUEST_ORIG(Entity_CallScript)(ctx, base);
+    OnScriptTick(ctx, base, GUEST_ORIG(Entity_CallScript));
 }
 
 // Mounted guns

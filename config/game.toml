@@ -271,6 +271,15 @@ LivingEntity_Step = 0x82553710
 # CryPhysics: a living entity's status query, (entity, pe_status)
 LivingEntity_GetStatus = 0x8254D5D8
 
+# CryEntitySystem: calls an entity's script, (entity, event, f1 frame time), with a script object and without a time
+Entity_ScriptUpdate = 0x820BEAC0
+Entity_ScriptUpdateWith = 0x820BE9A8
+Entity_CallScript = 0x820BEE98
+
+# Lua: pushes a number, (Lua state, f1), and names the value on top as a global, (Lua state, name)
+Lua_PushNumber = 0x823D7F50
+Lua_SetGlobal = 0x823D8510
+
 # Direct3D device fields the SDK does not know yet
 [layout]
 Device_Predication = 0x32A0  # SetPredication 8273D1E8's select, tile i is 3 << 2i
@@ -323,6 +332,10 @@ WheeledVehicleEntity_vtable = 0x8207E228
 
 # CryEntitySystem
 EntitySystem_pointer = 0x829122B0
+
+# CryScriptSystem: its object and the name of the frame time scripts read
+ScriptSystem_pointer = 0x8291288C
+ScriptFrameTime_name = 0x8206E4B8  # "_frametime"
 
 # CryGame, the debug page: the save and user managers
 SaveManager_pointer = 0x8293A79C
@@ -569,15 +582,11 @@ at = 0x820B42B0
 call = "AiScriptUpdate"
 regs = ["r7", "r31"]
 
-[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
-at = 0x820B42C8
-call = "AiScriptTime"
-regs = ["f1", "r31"]
-
-[[hook]]  # f1 = the frame time just read for OnUpdate, r31 the entity
-at = 0x820B42E0
-call = "AiScriptTime"
-regs = ["f1", "r31"]
+[[hook]]  # an entity's script timer ran out, before its OnTimer
+at = 0x820D20C4
+call = "ScriptTimerWaits"
+on_true = 0x820D20E0
+regs = []
 
 [[hook]]  # r1 the stack holding the speed an animation asks for, r29 the body, before it is asked
 at = 0x820B4614
