@@ -281,6 +281,10 @@ AnyPlayer_Update = 0x82238B00
 # Cry3DEngine: adds a light to the frame to draw next, (lights, light, position, angles)
 Lights_Add = 0x825C5160
 
+# CryInput: rumbles a pad's motor, (pad, motor, f1 strength, f2 seconds), and a pad's update, (pad, f1 frame time)
+Pad_Rumble = 0x823129A8
+Pad_Update = 0x82312368
+
 # CryGame: splashes a rain drop on the player's gun or arms, (player)
 Player_RainSplash = 0x82265B78
 

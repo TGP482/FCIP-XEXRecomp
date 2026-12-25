@@ -1130,6 +1130,61 @@ PPC_FUNC(GUEST(AnyPlayer_Update)) {
     g_muzzle_lights[player] = {g_game_seconds + fcip::kConsoleFrame, GF(light + kLightStrength)};
 }
 
+// Rumble
+
+// The console ends a rumble on the first frame past its time, so the 10 or 20 ms of most shots lasted a whole frame
+// there and less at high frame rates. A rumble now lasts the console's frames exactly, its last frame weakened to the
+// part that is left.
+
+constexpr uint32_t kPadMotors = 0x644;  // the pad's two motors
+constexpr uint32_t kMotorSize = 0x1C;
+constexpr uint32_t kMotorLeft = 0x10;  // seconds
+constexpr uint32_t kMotorStrength = 0x18;
+
+struct RumbleAsk {
+    uint64_t frame = 0;
+    double seconds = 0.0;
+};
+
+static std::unordered_map<uint32_t, RumbleAsk> g_rumble_asks;  // the last by motor
+
+// Counts down as the console did, on whole milliseconds in singles, whose rounding decides whether 0.1 s takes 3 frames
+// or 4. A time of 0 takes 2.
+static int RumbleFrames(double seconds) {
+    if (seconds <= 0.0) return 2;
+    auto clock = [](int frame) -> double {
+        return float(std::floor((g_game_seconds + frame * fcip::kConsoleFrame) * 1000.0)) * 0.001f;
+    };
+    int frames = 0;
+    for (float left = float(seconds); left > 0.0f; frames++) left = float(left - (clock(frames + 1) - clock(frames)));
+    return frames;
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Pad_Rumble));
+PPC_EXTERN_FUNC(GUEST_ORIG(Pad_Update));
+
+// (pad, motor, f1 strength, f2 seconds)
+PPC_FUNC(GUEST(Pad_Rumble)) {
+    RumbleAsk& last = g_rumble_asks[uint32_t(ctx.r[3]) + uint32_t(ctx.r[4]) * kMotorSize];
+    bool every_frame = last.frame + 1 == g_frames && last.seconds == ctx.f[2];
+    last = {g_frames, ctx.f[2]};
+    ctx.f[2] = RumbleFrames(ctx.f[2]) * fcip::kConsoleFrame;
+    // asked every frame, the last ask comes later here than in a 30 fps frame
+    if (every_frame) ctx.f[2] -= fcip::kConsoleFrame - g_frame_seconds;
+    GUEST_ORIG(Pad_Rumble)(ctx, base);
+}
+
+// (pad, f1 frame time)
+PPC_FUNC(GUEST(Pad_Update)) {
+    double frame = ctx.f[1];
+    for (uint32_t motor = 0; motor < 2; motor++) {
+        uint32_t at = uint32_t(ctx.r[3]) + kPadMotors + motor * kMotorSize;
+        double left = GF(at + kMotorLeft) - frame;
+        if (left > 0.0 && left < frame) WF(at + kMotorStrength, float(GF(at + kMotorStrength) * left / frame));
+    }
+    GUEST_ORIG(Pad_Update)(ctx, base);
+}
+
 // AI ticks
 
 // The AI system fully updates a quarter of its AI objects each call, and the AI characters' updates and scripts count
