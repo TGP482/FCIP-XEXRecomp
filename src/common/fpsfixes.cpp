@@ -999,6 +999,19 @@ PPC_FUNC(GUEST(Boat_WaterStep)) {
     WF(vehicle + kBoatSideDrag, side_drag);
 }
 
+// Birds and fish
+
+// Each update a bird has a 1 in 80 chance to pick a new place to fly to and a fish 1 in 40 to dart aside, so both
+// happened far too often at high frame rates. They now roll on the 30 fps ticks, and a dart keeps its strength.
+
+// r3 = the number just rolled, 0 never takes the chance
+void FlockRoll(PPCContext& ctx, uint8_t*) {
+    if (g_ai_tick == 0.0) ctx.r[3] = 0;
+}
+
+// f0 = a dart's acceleration, which lasts one update
+void FishDart(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
+
 // Engine revs
 
 // A vehicle's revs step in whole numbers each update and compare its speed with the last update's, which only changes

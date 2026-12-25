@@ -534,6 +534,21 @@ call = "NetTurnShare"
 regs = ["f12"]
 after = true
 
+[[hook]]  # r3 = the number a bird rolls for a new place to fly to
+at = 0x8220DAC8
+call = "FlockRoll"
+regs = ["r3"]
+
+[[hook]]  # r3 = the number a fish rolls to dart aside
+at = 0x8220E6C4
+call = "FlockRoll"
+regs = ["r3"]
+
+[[hook]]  # f0 = that dart's strength
+at = 0x8220E710
+call = "FishDart"
+regs = ["f0"]
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x823344C8
 call = "IndependentStep"
@@ -594,6 +609,10 @@ regs = ["r31"]
 # Title Update 1 (TU_1AL61US_0000004000000.0000000000081): the game code is built patched by it when it is in assets
 [[update]]
 sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
+
+[update.addresses]
+0x8220E6C4 = 0x8220E0B8  # the fish's FlockRoll and FishDart, their function's registers changed
+0x8220E710 = 0x8220E104
 
 # the game object lost 8 bytes before its loading screen
 [update.data]

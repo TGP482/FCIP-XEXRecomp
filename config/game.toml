@@ -663,6 +663,21 @@ call = "NetTurnShare"
 regs = ["f12"]
 after = true
 
+[[hook]]  # r3 = the number a bird rolls for a new place to fly to
+at = 0x8229CA8C
+call = "FlockRoll"
+regs = ["r3"]
+
+[[hook]]  # r3 = the number a fish rolls to dart aside
+at = 0x8229D6DC
+call = "FlockRoll"
+regs = ["r3"]
+
+[[hook]]  # f0 = that dart's strength
+at = 0x8229D728
+call = "FishDart"
+regs = ["f0"]
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"
@@ -758,6 +773,8 @@ sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
 
 [update.addresses]
 0x82228290 = 0x82228CB8  # JoinMissingUserMap's lookup, its next instruction's stack offset changed
+0x8229D6DC = 0x8229D9BC  # the fish's FlockRoll and FishDart, their function's registers changed
+0x8229D728 = 0x8229DA08
 
 # the game object lost 8 bytes before its loading screen, the HUD gained 4 before its selector
 [update.data]
