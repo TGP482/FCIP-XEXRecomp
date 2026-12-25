@@ -649,6 +649,17 @@ at = 0x821FB244
 call = "BreathBlink"
 regs = ["f5"]
 
+[[hook]]  # f31 = the share of its old position an entity another console controls keeps each update
+at = 0x820B3CDC
+call = "NetPositionKept"
+regs = ["f31"]
+
+[[hook]]  # f12 = 0.3, the share it turns to its new angles
+at = 0x820BA910
+call = "NetTurnShare"
+regs = ["f12"]
+after = true
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"

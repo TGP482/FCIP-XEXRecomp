@@ -387,6 +387,18 @@ void BreathBlink(PPCContext& ctx, uint8_t*) {
     ctx.f[5] = CarryAlpha(ctx.f[5], carry);
 }
 
+// Other players' movement
+
+// In system link games a player or vehicle another console controls is drawn easing to its body by a share each update,
+// as the body jumps at every packet. At high frame rates the easing was over at once and the jumps showed. The share
+// now follows the frame time.
+
+// f31 = the share of the old position kept
+void NetPositionKept(PPCContext& ctx, uint8_t*) { ctx.f[31] = float(std::pow(ctx.f[31], ConsoleFrames())); }
+
+// f12 = 0.3 just loaded, the share turned
+void NetTurnShare(PPCContext& ctx, uint8_t*) { ctx.f[12] = FrameShare(ctx.f[12]); }
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
