@@ -575,6 +575,42 @@ at = 0x8225DC98
 call = "SwayTurn"
 regs = ["f0"]
 
+[[hook]]  # f3 = 0.1, the share the view follows a vehicle's pitch by each update
+at = 0x82263704
+call = "ViewShareF3"
+regs = ["f3"]
+after = true
+
+[[hook]]  # f3 = the same for its roll
+at = 0x8226371C
+call = "ViewShareF3"
+regs = ["f3"]
+after = true
+
+[[hook]]  # f1 = the share the view turns to a fist attack's target by each update
+at = 0x8225D4DC
+call = "ViewShareF1"
+regs = ["f1"]
+after = true
+
+[[hook]]  # f3 = 0.1, the same for its pitch turning back
+at = 0x8225D5D4
+call = "ViewShareF3"
+regs = ["f3"]
+after = true
+
+[[hook]]  # f1 = 0.6, the share a crawling player tilts to the ground's slope by each update
+at = 0x82274520
+call = "ViewShareF1"
+regs = ["f1"]
+after = true
+
+[[hook]]  # f3 = 0.1, the same for his view's pitch
+at = 0x82274604
+call = "ViewShareF3"
+regs = ["f3"]
+after = true
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"

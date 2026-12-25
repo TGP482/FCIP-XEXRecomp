@@ -324,6 +324,19 @@ void SwimUpSpeed(PPCContext& ctx, uint8_t*) { ctx.f[30] = float(ctx.f[30] / Cons
 // f0 = the turn since the last frame, before its limit of 2 degrees
 void SwayTurn(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
 
+// View turns
+
+// The view's own turns move by a share of what is left each update: following a vehicle's pitch and roll, to a fist
+// attack's target and back, and to the ground's slope when crawling. At high frame rates they snapped. The share now
+// follows the frame time.
+
+// a console frame's share, for this frame's time
+static double FrameShare(double share) { return 1.0 - std::pow(1.0 - share, ConsoleFrames()); }
+
+// the share just loaded
+void ViewShareF1(PPCContext& ctx, uint8_t*) { ctx.f[1] = FrameShare(ctx.f[1]); }
+void ViewShareF3(PPCContext& ctx, uint8_t*) { ctx.f[3] = FrameShare(ctx.f[3]); }
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
@@ -915,7 +928,7 @@ PPC_FUNC(GUEST(Player_RainSplash)) {
 // at high frame rates. The share now follows the frame time.
 
 // 4 for a console frame
-static double TwistDivisor() { return 1.0 / (1.0 - std::pow(0.75, ConsoleFrames())); }
+static double TwistDivisor() { return 1.0 / FrameShare(0.25); }
 
 // the divisor 4 just loaded, for the yaw and the pitch
 void AimTwistF10(PPCContext& ctx, uint8_t*) { ctx.f[10] = TwistDivisor(); }
