@@ -1,6 +1,7 @@
 // keyboard and mouse as the pad, mouse look and the pointer lock
 #pragma once
 #include <cstdint>
+#include <span>
 
 struct PPCContext;
 
@@ -27,6 +28,7 @@ void NoteMenu(bool menu, bool title);
 bool InMenu();
 bool OnTitle();
 uint32_t LocalPlayer();  // the keyboard's CPlayer, in split screen the client on its port
+std::span<const uint32_t> SlotPlayers();  // each split screen client's CPlayer, 0 without one; guest thread only
 
 // default.xex's noclip: port 0 after the keys merged in, then the local player before its view is built
 inline void (*g_noclip_pad)(input::Pad& pad) = nullptr;

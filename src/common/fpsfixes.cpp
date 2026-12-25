@@ -710,7 +710,7 @@ static void ShowTicked(PPCContext& ctx, uint32_t world, float since) {
 }
 
 // AI characters' living entities step on the AI's ticks (AI ticks below), shown blended from their last two ticks.
-// So does the local player's: its step pins it at the foot of a steep slope and pushes it off by a fixed amount each
+// So do the local players': the step pins one at the foot of a steep slope and pushes it off by a fixed amount each
 // step, tuned to the console's 30 fps steps, so at high frame rates it bounced back off small ledges.
 // The position query's easing up a step takes the blended height, still at the foot of the step, for the end of the
 // climb and stops. The tick now eases the true position and the frames blend between the eased ones.
@@ -951,7 +951,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     double frame_time = ctx.f[1];
     RestoreTicked(ctx, world);
     ctx.f[1] = frame_time;  // the wheel rebuild's guest calls change it
-    ListLivingBody(PlayerPhysics(fcip::LocalPlayer()));
+    for (uint32_t player : fcip::SlotPlayers()) ListLivingBody(PlayerPhysics(player));
     RestoreLivingBodies(world);
     RestoreRagdolls(world);
     WF(world + kWorldGranularity, kTick);

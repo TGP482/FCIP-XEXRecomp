@@ -451,6 +451,7 @@ void Press(uint32_t tracker, float time) {
 namespace fcip {
 
 uint32_t LocalPlayer() { return g_local_player; }
+std::span<const uint32_t> SlotPlayers() { return g_slot_players; }
 
 bool MouseLookActive() {
     if (MenuOpen() || g_editor_shell || GetForegroundWindow() != static_cast<HWND>(app::Window())) return false;
@@ -789,6 +790,7 @@ PPC_FUNC(GUEST(CPlayer_ProcessView)) {
 // (this) a checkpoint reload frees the player before the new one's first ProcessView
 PPC_FUNC(GUEST(CPlayer_Destruct)) {
     uint32_t player = uint32_t(ctx.r[3]);
+    std::ranges::replace(g_slot_players, player, 0u);
     g_local_player.compare_exchange_strong(player, 0);
     GUEST_ORIG(CPlayer_Destruct)(ctx, base);
 }
