@@ -324,6 +324,19 @@ void SwimUpSpeed(PPCContext& ctx, uint8_t*) { ctx.f[30] = float(ctx.f[30] / Cons
 // f0 = the turn since the last frame, before its limit of 2 degrees
 void SwayTurn(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
 
+// Fire rate
+
+// A weapon fires on the first frame past its fire_rate, so at 30 fps 0.07 and 0.08 s guns both fired every 0.1 s; at
+// high frame rates they fired up to 40% faster. The gap is now rounded up to console frames.
+
+// f13 = the least seconds since the last shot
+void FireGap(PPCContext& ctx, uint8_t*) {
+    double frame = fcip::FrameTime();
+    if (frame >= fcip::kConsoleFrame) return;  // the AI's ticks and slow frames already round it
+    double frames = std::ceil(ctx.f[13] / fcip::kConsoleFrame - 0.01);
+    ctx.f[13] = frames * fcip::kConsoleFrame - frame * 0.5;  // half a frame early, so the pace holds on average
+}
+
 // View turns
 
 // The view's own turns move by a share of what is left each update: following a vehicle's pitch and roll, to a fist

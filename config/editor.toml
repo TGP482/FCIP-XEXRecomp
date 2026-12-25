@@ -482,6 +482,12 @@ call = "ViewShareF3"
 regs = ["f3"]
 after = true
 
+[[hook]]  # f13 = a weapon's fire_rate, the least seconds between its shots
+at = 0x82245FB4
+call = "FireGap"
+regs = ["f13"]
+after = true
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x823344C8
 call = "IndependentStep"
