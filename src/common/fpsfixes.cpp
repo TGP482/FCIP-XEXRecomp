@@ -400,6 +400,13 @@ void NetPositionKept(PPCContext& ctx, uint8_t*) { ctx.f[31] = float(std::pow(ctx
 // f12 = 0.3 just loaded, the share turned
 void NetTurnShare(PPCContext& ctx, uint8_t*) { ctx.f[12] = FrameShare(ctx.f[12]); }
 
+// End of match view
+
+// Once a multiplayer match ends the view circles the map a degree each update. It now follows the frame time.
+
+// f0 = its angle, before the degree is added
+void CirclingView(PPCContext& ctx, uint8_t*) { ctx.f[0] += ConsoleFrames() - 1.0; }
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it

@@ -557,6 +557,11 @@ call = "BoatSprayTime"
 at = 0x82133A84
 call = "BoatSprayTime"
 
+[[hook]]  # f0 = the end of match view's angle, before it turns a degree
+at = 0x8224D200
+call = "CirclingView"
+regs = ["f0"]
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x823344C8
 call = "IndependentStep"
