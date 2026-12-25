@@ -35,6 +35,8 @@ static double g_game_seconds = 0.0;  // the frame times added up, without pauses
 static uint64_t g_frames = 0;  // frames the timer has stepped, without paused ones
 static double g_ai_carry = 0.0;  // time toward the next AI and physics tick
 static double g_ai_tick = 0.0;  // this frame's AI and physics tick, the time since the last, 0 between ticks
+static uint64_t g_tick_frame = 0;  // the frame of the last AI tick and of the one before
+static uint64_t g_tick_frame_before = 0;
 static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
 
 static double GuestDouble(uint32_t va) {
@@ -89,7 +91,10 @@ PPC_FUNC(GUEST(Timer_Update)) {
     g_ai_carry += played;
     g_ai_tick = std::floor(g_ai_carry / fcip::kConsoleFrame) * fcip::kConsoleFrame;
     g_ai_carry -= g_ai_tick;
-    if (g_ai_tick > 0.0) g_ai_span = g_ai_tick;
+    if (g_ai_tick == 0.0) return;
+    g_ai_span = g_ai_tick;
+    g_tick_frame_before = g_tick_frame;
+    g_tick_frame = g_frames;
 }
 
 // the frame time in milliseconds just before the menus and the UI truncate it
@@ -485,20 +490,24 @@ static void WriteBodyPose(uint32_t entity, size_t i, const Pose& pose) {
     WritePose(part + kPartPosition, part + kPartRotation, pose);
 }
 
-// positions lerped, orientations normalised lerped along the shorter arc
-static Pose Blend(const Pose& a, const Pose& b, float t) {
-    Pose pose;
-    for (int i = 0; i < 3; i++) pose.position[i] = a.position[i] + (b.position[i] - a.position[i]) * t;
+// normalised lerp along the shorter arc
+static void BlendRotation(const float (&a)[4], const float (&b)[4], float t, float (&blended)[4]) {
     float dot = 0.0f;
-    for (int i = 0; i < 4; i++) dot += a.rotation[i] * b.rotation[i];
+    for (int i = 0; i < 4; i++) dot += a[i] * b[i];
     float side = dot < 0.0f ? -1.0f : 1.0f;
     float length = 0.0f;
     for (int i = 0; i < 4; i++) {
-        pose.rotation[i] = a.rotation[i] + (b.rotation[i] * side - a.rotation[i]) * t;
-        length += pose.rotation[i] * pose.rotation[i];
+        blended[i] = a[i] + (b[i] * side - a[i]) * t;
+        length += blended[i] * blended[i];
     }
     float scale = length > 0.0f ? 1.0f / std::sqrt(length) : 1.0f;
-    for (float& value : pose.rotation) value *= scale;
+    for (float& value : blended) value *= scale;
+}
+
+static Pose Blend(const Pose& a, const Pose& b, float t) {
+    Pose pose;
+    for (int i = 0; i < 3; i++) pose.position[i] = a.position[i] + (b.position[i] - a.position[i]) * t;
+    BlendRotation(a.rotation, b.rotation, t, pose.rotation);
     return pose;
 }
 
@@ -1154,6 +1163,100 @@ static void ShowTurn(uint32_t player, bool ticked) {
     SetDrawnAngles(player, BlendAngles(turn.from, turn.to, AiTickPart()));
 }
 
+// Aim and head turns
+
+// An AI's body twists to its aim and its head looks around on the ticks, so both moved in 30 fps steps. They now show
+// blended between the last two.
+
+constexpr uint32_t kTwistAxes = 3;
+
+struct Twist {
+    float from;
+    float to;             // in degrees
+    uint64_t set_at = 0;  // the tick's frame it was last set on
+};
+
+struct Look {
+    float rotation[4];
+    float weight;
+};
+
+struct HeadLook {
+    Look from;
+    Look to;
+    uint64_t set_at = 0;
+};
+
+struct BodyTurns {
+    Twist twists[kTwistAxes];
+    HeadLook head;
+};
+
+static std::unordered_map<uint32_t, BodyTurns> g_body_turns;  // by entity
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Character_SetTwist));
+PPC_EXTERN_FUNC(GUEST_ORIG(Character_SetLook));
+
+static float ShownTwist(const Twist& twist) { return twist.from + Turn(twist.from, twist.to) * AiTickPart(); }
+
+// the blended look in guest memory
+static uint32_t ShownLook(const HeadLook& head, float& weight) {
+    static const uint32_t rotation = mem::AllocSystem(sizeof(Look::rotation));
+    float t = AiTickPart();
+    float blended[4];
+    BlendRotation(head.from.rotation, head.to.rotation, t, blended);
+    for (int i = 0; i < 4; i++) WF(rotation + i * 4, blended[i]);
+    weight = head.from.weight + (head.to.weight - head.from.weight) * t;
+    return rotation;
+}
+
+// (entity, slot, axis, f1 degrees)
+PPC_FUNC(GUEST(Character_SetTwist)) {
+    uint32_t entity = uint32_t(ctx.r[3]);
+    uint32_t axis = uint32_t(ctx.r[5]);
+    if (g_ai_tick > 0.0 && axis < kTwistAxes && AiCharacterEntity(entity)) {
+        Twist& twist = g_body_turns[entity].twists[axis];
+        float degrees = float(ctx.f[1]);
+        bool follows = twist.set_at != 0 && twist.set_at == g_tick_frame_before;
+        twist = {follows ? twist.to : degrees, degrees, g_tick_frame};
+        ctx.f[1] = ShownTwist(twist);
+    }
+    GUEST_ORIG(Character_SetTwist)(ctx, base);
+}
+
+// (entity, slot, rotation or 0 for none, f1 weight)
+PPC_FUNC(GUEST(Character_SetLook)) {
+    uint32_t entity = uint32_t(ctx.r[3]);
+    uint32_t rotation = uint32_t(ctx.r[5]);
+    if (g_ai_tick > 0.0 && rotation && AiCharacterEntity(entity)) {
+        HeadLook& head = g_body_turns[entity].head;
+        Look look{{GF(rotation), GF(rotation + 4), GF(rotation + 8), GF(rotation + 12)}, float(ctx.f[1])};
+        bool follows = head.set_at != 0 && head.set_at == g_tick_frame_before;
+        head = {follows ? head.to : look, look, g_tick_frame};
+        float weight;
+        ctx.r[5] = ShownLook(head, weight);
+        ctx.f[1] = weight;
+    }
+    GUEST_ORIG(Character_SetLook)(ctx, base);
+}
+
+// between ticks
+static void ShowBodyTurns(PPCContext& ctx, uint32_t entity) {
+    auto turns = g_body_turns.find(entity);
+    if (turns == g_body_turns.end()) return;
+    for (uint32_t axis = 0; axis < kTwistAxes; axis++) {
+        const Twist& twist = turns->second.twists[axis];
+        if (twist.set_at != g_tick_frame) continue;
+        ctx.f[1] = ShownTwist(twist);
+        CallGuest(ctx, SYM_Character_SetTwist, {entity, 0, axis});
+    }
+    if (turns->second.head.set_at != g_tick_frame) return;
+    float weight;
+    uint32_t rotation = ShownLook(turns->second.head, weight);
+    ctx.f[1] = weight;
+    CallGuest(ctx, SYM_Character_SetLook, {entity, 0, rotation});
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(AISystem_Update));
 
 PPC_FUNC(GUEST(AISystem_Update)) {
@@ -1162,6 +1265,11 @@ PPC_FUNC(GUEST(AISystem_Update)) {
         return;
     }
     std::erase_if(g_turns, [](const auto& entry) { return g_frames - entry.second.seen > 1; });
+    std::erase_if(g_body_turns, [](const auto& entry) {
+        uint64_t set_at = entry.second.head.set_at;
+        for (const Twist& twist : entry.second.twists) set_at = std::max(set_at, twist.set_at);
+        return set_at < g_tick_frame_before;
+    });
     ForGuns(ctx, [&](uint32_t entity, Gun& gun) { ShowGun(ctx, entity, gun, 1.0f); });
     OnAiTick([&] { GUEST_ORIG(AISystem_Update)(ctx, base); });
     for (auto& [id, gun] : g_guns) {
@@ -1219,6 +1327,7 @@ PPC_FUNC(GUEST(AIPlayer_Update)) {
     }
     auto gun = g_guns.find(gun_id);
     if (gun != g_guns.end()) gun->second.seen = g_frames;
+    ShowBodyTurns(ctx, R32(player + kPlayerEntity));
     if (Posed(player)) {
         PoseGunner(ctx, player);
     } else {

@@ -183,6 +183,12 @@ Vehicle_EngineRevs = 0x82181F48
 # CryGame: a gunship's AI flies it, once an AI update, (pilot, goal)
 Gunship_Fly = 0x823042C8
 
+# CryEntitySystem: twists a character's body to its aim, (entity, slot, axis, f1 degrees)
+Character_SetTwist = 0x8219BD30
+
+# CryEntitySystem: turns a character's head, (entity, slot, rotation, f1 weight)
+Character_SetLook = 0x8219BD80
+
 # CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
 WheeledVehicle_PlaceWheels = 0x82444BC8
 
