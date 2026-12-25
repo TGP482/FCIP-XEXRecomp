@@ -549,6 +549,16 @@ call = "SwimUpSpeed"
 regs = ["f30"]
 after = true
 
+[[hook]]  # f0 = the view's pitch since the last frame, before the weapon trails it
+at = 0x8225CB7C
+call = "SwayTurn"
+regs = ["f0"]
+
+[[hook]]  # f0 = the same for its yaw
+at = 0x8225DC98
+call = "SwayTurn"
+regs = ["f0"]
+
 [[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
 at = 0x82514404
 call = "IndependentStep"

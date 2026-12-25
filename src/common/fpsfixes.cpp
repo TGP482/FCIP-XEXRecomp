@@ -311,6 +311,14 @@ void WaterBobRoll(PPCContext& ctx, uint8_t*) {
 // f30 = 25 times the frame time
 void SwimUpSpeed(PPCContext& ctx, uint8_t*) { ctx.f[30] = float(ctx.f[30] / ConsoleFrames()); }
 
+// Weapon sway
+
+// The weapon trails the view by the degrees it turned since the last frame, so at high frame rates it hardly swayed.
+// The turn is now counted per console frame.
+
+// f0 = the turn since the last frame, before its limit of 2 degrees
+void SwayTurn(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
+
 // Virtual keyboard
 
 #if HAS_VirtualKeyboard_Update  // the editor never opens it
