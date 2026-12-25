@@ -98,10 +98,10 @@ void WholeFrameMsF13(PPCContext& ctx, uint8_t*) { ctx.f[13] = g_frame_ms; }
 
 // Animation
 
-// A model's animation advances in whole 1/120 s steps, the rest carried to its next update. Above 120 fps frames then
-// alternate one step and none, so poses and root motion moved in jerks. Those frames now advance by their own time.
+// A model's animation advances in whole 1/120 s steps, the rest carried to its next update. A console frame is four of
+// them, but at higher frame rates the count changed from frame to frame, one and two at 100 fps, one and none past 120,
+// so poses and root motion moved in jerks. Frames shorter than the console's now advance by their own time.
 
-constexpr float kStep = 1.0f / 120.0f;  // the MORE type's step, set by its constructor 82447C30
 // the model's animation: +0x18 its clock, whose +0x24 is the carried time; +0x20 set once this update stepped
 constexpr uint32_t kAnimationClock = 0x18;
 constexpr uint32_t kClockCarry = 0x24;
@@ -119,7 +119,7 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Animation_Step));
 PPC_FUNC(GUEST(Animation_Step)) {
     uint32_t animation = uint32_t(ctx.r[3]);
     uint32_t time = uint32_t(ctx.r[5]);
-    if (GF(time) >= kStep) {
+    if (GF(time) >= fcip::kConsoleFrame) {
         GUEST_ORIG(Animation_Step)(ctx, base);
         return;
     }
