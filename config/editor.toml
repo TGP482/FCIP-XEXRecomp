@@ -582,11 +582,11 @@ regs = ["f0"]
 
 [[hook]]  # before an entity's client OnUpdate, once its server one ran
 at = 0x82133B60
-call = "BoatSprayTime"
+call = "ClientScriptUpdate"
 
 [[hook]]  # the same with a script object
 at = 0x82133A84
-call = "BoatSprayTime"
+call = "ClientScriptUpdate"
 
 [[hook]]  # f0 = feral vision's strength, the share of the eye adaptation's brightness kept
 at = 0x8215C13C
@@ -607,6 +607,11 @@ regs = ["f26", "f21"]
 at = 0x8212945C
 call = "AiScriptUpdate"
 regs = ["r7", "r31"]
+
+[[hook]]  # f1 = a vehicle's speed its script asked for
+at = 0x82223354
+call = "ScriptVehicleSpeed"
+regs = ["f1"]
 
 [[hook]]  # an entity's script timer ran out, before its OnTimer
 at = 0x8218DB60

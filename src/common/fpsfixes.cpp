@@ -1324,10 +1324,25 @@ static bool OfClass(uint32_t entity, std::span<const uint16_t> classes) {
     return std::ranges::find(classes, R16(entity + kEntityClass)) != classes.end();
 }
 
-// the entity, between its server OnUpdate and its client one, which sprays
-void BoatSprayTime(PPCContext& ctx, uint8_t*) {
+// A truck counts the updates each wheel has been off the ground, and one side's reaching 12, 0.4 s on the console,
+// plays its two wheels sound, so at high frame rates small bumps did. The count, which skips a still truck, now runs
+// on the ticks.
+
+constexpr uint16_t kWheelCounters[] = {88, 91, 92, 96};  // Unimog, Humvee, Buggy, PickupTruck
+
+static bool g_wheel_count_waits = false;
+
+// the entity, between its server OnUpdate and its client one, which sprays and counts
+void ClientScriptUpdate(PPCContext& ctx, uint8_t*) {
     uint32_t entity = uint32_t(ctx.r[kEditor ? 31 : 29]);
     if (OfClass(entity, kBoats)) SetScriptFrameTime(ctx, std::max(fcip::FrameTime(), fcip::kConsoleFrame));
+    g_wheel_count_waits = g_ai_tick == 0.0 && OfClass(entity, kWheelCounters);
+}
+
+// f1 = a vehicle's speed for its script, whose client OnUpdate asks for the count first
+void ScriptVehicleSpeed(PPCContext& ctx, uint8_t*) {
+    if (g_wheel_count_waits) ctx.f[1] = 0.0;
+    g_wheel_count_waits = false;
 }
 
 static void UpdateScript(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
@@ -1336,6 +1351,7 @@ static void UpdateScript(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
     bool boat = OfClass(entity, kBoats);
     if (OfClass(entity, kEmitters)) ctx.f[1] = g_ai_tick;
     script_call(ctx, base);
+    g_wheel_count_waits = false;
     if (boat) SetScriptFrameTime(ctx, fcip::FrameTime());
 }
 
