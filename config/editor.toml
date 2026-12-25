@@ -189,6 +189,9 @@ Character_SetTwist = 0x8219BD30
 # CryEntitySystem: turns a character's head, (entity, slot, rotation, f1 weight)
 Character_SetLook = 0x8219BD80
 
+# CryPhysics: a ragdoll's step, (ragdoll, f1 step)
+Ragdoll_Step = 0x8241D7A0
+
 # CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
 WheeledVehicle_PlaceWheels = 0x82444BC8
 

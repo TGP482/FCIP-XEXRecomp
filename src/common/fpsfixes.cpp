@@ -464,7 +464,7 @@ constexpr uint32_t kPartRotation = 0x18;
 
 constexpr float kTick = 1.0f / 30.0f;
 constexpr float kTurn = 6.2831853f;
-constexpr uint32_t kMaxParts = 32;
+constexpr uint32_t kMaxParts = 128;  // a ragdoll has more than 32
 constexpr uint32_t kMaxBodies = 4096;
 
 struct Pose {
@@ -584,14 +584,20 @@ static Wheel BlendWheel(const Wheel& a, const Wheel& b, float t, float span) {
     return {a.length + (b.length - a.length) * t, a.spin + turned * t, b.spin_rate};
 }
 
-// every body the world steps on its ticks; the list only ever holds live entities
+// one of the world's lists, which only ever hold live entities
 template <class Visit>
-static void ForTickedEntities(uint32_t world, Visit visit) {
-    uint32_t entity = R32(world + kWorldRigid);
+static void ForEntities(uint32_t list, Visit visit) {
+    uint32_t entity = R32(list);
     for (uint32_t n = 0; entity && n < kMaxBodies; n++) {
         visit(entity);
         entity = R32(entity + kEntityNext);
     }
+}
+
+// every body the world steps on its ticks
+template <class Visit>
+static void ForTickedEntities(uint32_t world, Visit visit) {
+    ForEntities(world + kWorldRigid, visit);
 }
 
 // the blended bodies the world steps on this frame
@@ -792,15 +798,13 @@ static Position EasedPosition(PPCContext& ctx, uint32_t entity, Ease& ease) {
     return eased;
 }
 
-// the AI bodies in the world's living list, which only ever holds live entities
+// the listed bodies in the world's living list
 template <class Visit>
 static void ForLivingBodies(uint32_t world, Visit visit) {
-    uint32_t entity = R32(world + kWorldLiving);
-    for (uint32_t n = 0; entity && n < kMaxBodies; n++) {
+    ForEntities(world + kWorldLiving, [&visit](uint32_t entity) {
         auto found = g_living_bodies.find(entity);
         if (found != g_living_bodies.end()) visit(entity, found->second);
-        entity = R32(entity + kEntityNext);
-    }
+    });
 }
 
 // true positions back along the axes still as shown; an axis the game moved the body on shows there at once. Swimming
@@ -876,6 +880,69 @@ PPC_FUNC(GUEST(RigidEntity_StartStep)) {
     if (ctx.f[1] != 0.0) GUEST_ORIG(RigidEntity_StartStep)(ctx, base);
 }
 
+// Ragdolls
+
+// A dead character's ragdoll steps by a fixed 17 ms on a clock of its own, so past 59 fps it moved in 59 fps steps.
+// It now shows blended between its last two.
+
+constexpr uint32_t kWorldIndependent = 0x1D4;
+constexpr uint32_t kRagdollClock = 0x170;  // seconds since its last step, a whole step or more once asleep
+constexpr float kRagdollStep = 0.017f;
+
+struct Ragdoll {
+    Body before;
+    Body after;  // the last step
+    Body shown;
+    uint64_t seen;
+};
+
+static std::unordered_map<uint32_t, Ragdoll> g_ragdolls;
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Ragdoll_Step));
+
+// (ragdoll, f1 step)
+PPC_FUNC(GUEST(Ragdoll_Step)) {
+    uint32_t entity = uint32_t(ctx.r[3]);
+    Body before = ReadBody(entity);
+    GUEST_ORIG(Ragdoll_Step)(ctx, base);
+    g_ragdolls[entity] = {before, ReadBody(entity), {}, g_frames};
+}
+
+template <class Visit>
+static void ForRagdolls(uint32_t world, Visit visit) {
+    ForEntities(world + kWorldIndependent, [&visit](uint32_t entity) {
+        auto found = g_ragdolls.find(entity);
+        if (found != g_ragdolls.end()) visit(entity, found->second);
+    });
+}
+
+// the last step's poses back where the blended ones still show
+static void RestoreRagdolls(uint32_t world) {
+    ForRagdolls(world, [](uint32_t entity, Ragdoll& ragdoll) {
+        Body now = ReadBody(entity);
+        for (size_t i = 0; i < now.size() && i < ragdoll.shown.size(); i++) {
+            if (now[i] == ragdoll.shown[i]) WriteBodyPose(entity, i, ragdoll.after[i]);
+        }
+    });
+}
+
+static void ShowRagdolls(uint32_t world) {
+    ForRagdolls(world, [](uint32_t entity, Ragdoll& ragdoll) {
+        ragdoll.seen = g_frames;
+        ragdoll.shown.clear();
+        Body now = ReadBody(entity);
+        if (now.size() != ragdoll.after.size() || now.size() != ragdoll.before.size()) return;
+        float t = std::min(GF(entity + kRagdollClock) / kRagdollStep, 1.0f);
+        for (size_t i = 0; i < now.size(); i++) {
+            bool moved = now[i] != ragdoll.after[i];  // by the game
+            if (moved) ragdoll.before[i] = ragdoll.after[i] = now[i];
+            ragdoll.shown.push_back(Blend(ragdoll.before[i], ragdoll.after[i], t));
+            WriteBodyPose(entity, i, ragdoll.shown[i]);
+        }
+    });
+    std::erase_if(g_ragdolls, [](const auto& entry) { return entry.second.seen != g_frames; });
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(PhysicalWorld_TimeStep));
 
 // (world, f1 frame time)
@@ -886,6 +953,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     ctx.f[1] = frame_time;  // the wheel rebuild's guest calls change it
     ListLivingBody(PlayerPhysics(fcip::LocalPlayer()));
     RestoreLivingBodies(world);
+    RestoreRagdolls(world);
     WF(world + kWorldGranularity, kTick);
     WF(world + kWorldCarry, float(g_ai_tick - frame_time));  // the world adds the frame time and rounds to ticks
     std::unordered_map<uint32_t, Sample> before;
@@ -897,6 +965,7 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     if (g_ai_tick > 0.0) g_ticked = TickBodies(world, before, float(g_ai_tick));
     HideTimeOver(world);
     ShowTicked(ctx, world, float(g_ai_carry));
+    ShowRagdolls(world);
 }
 
 // Boats
