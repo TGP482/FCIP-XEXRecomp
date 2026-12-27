@@ -756,6 +756,11 @@ at = 0x8229D728
 call = "FishDart"
 regs = ["f0"]
 
+[[hook]]  # f13 = how far off its way a fish strays
+at = 0x8229D578
+call = "FishStray"
+regs = ["f13"]
+
 [[hook]]  # before an entity's client OnUpdate, once its server one ran
 at = 0x820BEB44
 call = "ClientScriptUpdate"
@@ -869,7 +874,8 @@ sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
 
 [update.addresses]
 0x82228290 = 0x82228CB8  # JoinMissingUserMap's lookup, its next instruction's stack offset changed
-0x8229D6DC = 0x8229D9BC  # the fish's FlockRoll and FishDart, their function's registers changed
+0x8229D578 = 0x8229D858  # the fish's FishStray, FlockRoll and FishDart, their function's registers changed
+0x8229D6DC = 0x8229D9BC
 0x8229D728 = 0x8229DA08
 
 # the game object lost 8 bytes before its loading screen, the HUD gained 4 before its selector

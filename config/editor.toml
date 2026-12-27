@@ -627,6 +627,11 @@ at = 0x8220E710
 call = "FishDart"
 regs = ["f0"]
 
+[[hook]]  # f13 = how far off its way a fish strays
+at = 0x8220E55C
+call = "FishStray"
+regs = ["f13"]
+
 [[hook]]  # before an entity's client OnUpdate, once its server one ran
 at = 0x82133B60
 call = "ClientScriptUpdate"
@@ -707,7 +712,8 @@ regs = ["r31"]
 sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
 
 [update.addresses]
-0x8220E6C4 = 0x8220E0B8  # the fish's FlockRoll and FishDart, their function's registers changed
+0x8220E55C = 0x8220DF50  # the fish's FishStray, FlockRoll and FishDart, their function's registers changed
+0x8220E6C4 = 0x8220E0B8
 0x8220E710 = 0x8220E104
 
 # the game object lost 8 bytes before its loading screen

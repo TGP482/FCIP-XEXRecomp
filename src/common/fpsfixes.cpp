@@ -1319,6 +1319,9 @@ void FlockRoll(PPCContext& ctx, uint8_t*) {
 // f0 = a dart's acceleration, which lasts one update
 void FishDart(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
 
+// f13 = how far off its way a fish strays at random each update, which many small steps mostly cancel out
+void FishStray(PPCContext& ctx, uint8_t*) { ctx.f[13] = float(ctx.f[13] / std::sqrt(ConsoleFrames())); }
+
 // Engine revs
 
 // A vehicle's revs step in whole numbers each update and compare its speed with the last update's, which only changes
