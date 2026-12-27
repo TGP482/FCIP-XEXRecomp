@@ -286,6 +286,7 @@ Game_pointer = 0x828C729C
 MenuManager_vtable = 0x82070C34
 UIGlyph_table = 0x82067160
 UIList_vtable = 0x82002F20
+UIMatrixStack_pointer = 0x828F6ABC
 UISystem_pointer = 0x828DE514
 
 # CrySystem: return addresses of the startup movie and screen calls

@@ -144,7 +144,8 @@ enum RowId {
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
     kPadHoldAim, kGyroRecenter, kPlayer1, kPlayer2, kPlayer3, kPlayer4,
-    kPauseOnFocusLoss, kAchievementNotification, kLanguage, kVibration, kAimAcceleration, kRenderer, kShaderCompilation
+    kPauseOnFocusLoss, kAchievementNotification, kLanguage, kVibration, kAimAcceleration, kRenderer, kShaderCompilation,
+    kHudPosition
 };
 
 constexpr Row kSettingsRows[] = {
@@ -162,6 +163,8 @@ constexpr Row kSettingsRows[] = {
      "Caps the frame rate to your monitor's refresh rate or a custom value, or removes the cap"},
     {Kind::Value, kFpsCounter, "FPS COUNTER", "Displays the frame rate on screen"},
     {Kind::Value, kColourBlind, "COLOUR BLIND MODE", "Adjusts the colours for protanopia, deuteranopia or tritanopia"},
+    {Kind::Value, kHudPosition, "HUD POSITION",
+     "Console keeps the game's own HUD placement, PC moves it closer to the screen edges"},
     {Kind::Heading, -1, "GRAPHICS", "Renderer, ambient occlusion, antialiasing, texture filtering, shadows, draw distance, global illumination, fog, clouds, caustics, ocean, frame generation and shader compilation"},
     {Kind::Value, kRenderer, "RENDERER",
      "The graphics API the game draws with, switched as it runs, the best one for your PC is picked by default"},
@@ -709,6 +712,10 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
         case kColourBlind:
             StepName(s.colour_blind, kColourBlindNames, step, text);
             break;
+        case kHudPosition:
+            Flip(Get().pc_hud, step);
+            std::snprintf(text, sizeof(text), "%s", Get().pc_hud ? "PC" : "CONSOLE");
+            break;
         case kShadowFilter:
             StepName(Get().shadow_filter, kShadowFilterNames, step, text);
             if (Get().shadow_filter >= kFilterRay && !gpu::RayTracing()) {
@@ -1042,6 +1049,7 @@ void InitMenu() {
     auto resolution_and_fov = [] { DrawSettings(kRenderResolution, kViewmodelFov); };
     panel::AddRows({"RENDER RESOLUTION", resolution_and_fov, RestoreSettings, true});
     panel::AddRows({"FPS COUNTER", [] { DrawSettings(kFpsCounter, kFpsCounter); }, nullptr, true});
+    panel::AddRows({"COLOUR BLIND MODE", [] { DrawSettings(kHudPosition, kHudPosition); }, nullptr});
     panel::AddRows({"RENDERER", [] { DrawSettings(kAmbientOcclusion, kAmbientOcclusion); }, nullptr});
     panel::AddRows({"MSAA", [] { DrawSettings(kAntiAliasing, kSmaa); }, nullptr, true});
     panel::AddRows({"ANISOTROPIC FILTERING", [] { DrawSettings(kShadowResolution, kShaderCompilation); }, nullptr});

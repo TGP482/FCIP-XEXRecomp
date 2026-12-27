@@ -28,6 +28,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 - **Max Frame Rate** - Caps the frame rate to your monitor's refresh rate or a custom value, or removes the cap entirely, replacing the Xbox 360's 30 FPS limiter.
 - **FPS Counter** - Displays the frame rate on screen.
 - **Colour Blind Mode** - Adjusts the colours for Protanopia, Deuteranopia or Tritanopia.
+- **HUD Position** - Switch between the original console HUD placement and a PC one closer to the screen edges.
 
 ### Graphics
 - **Renderer** - Choose between DirectX 12, DirectX 11 and Vulkan, which can be switched while the game is running.

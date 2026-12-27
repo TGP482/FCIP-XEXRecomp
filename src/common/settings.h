@@ -14,6 +14,7 @@ namespace fcip {
 struct Settings {
     float fov = 90.0f;  // true horizontal degrees, 45 to 140
     float viewmodel_fov = 90.0f;  // the weapon and arms on the same measure, 90 keeps the game's
+    bool pc_hud = false;  // the HUD nearer the screen edges, else as on the console
     bool smaa = false;          // over the finished frame, HUD included; combines with MSAA
     bool taa = false;           // temporal anti aliasing in place of MSAA, at the render resolution
     bool fsr = false;           // AMD FSR in place of MSAA, the render resolution its input

@@ -13,6 +13,7 @@
 #include <iterator>
 #include <mutex>
 
+#include "common/hud_position.h"
 #include "common/input.h"
 #include "common/keys.h"
 #include "common/view_clip.h"
@@ -993,5 +994,6 @@ PPC_FUNC(sub_82313E70) {
     if (name == kMapManagerPage && fcip::editor::g_solo) fcip::editor::UpdateLevelManager(ctx, page);
     bool console = std::find(std::begin(kConsolePages), std::end(kConsolePages), name) != std::end(kConsolePages);
     if (console && fcip::editor::ShellUp()) return;
+    fcip::HudPage hud(page);
     __imp__sub_82313E70(ctx, base);
 }

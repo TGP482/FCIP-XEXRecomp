@@ -16,6 +16,7 @@
 
 #include "app/app.h"
 #include "common/fps_counter.h"
+#include "common/hud_position.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
@@ -364,6 +365,7 @@ PPC_FUNC(GUEST(UIWidget_Draw)) {
     float outer = g_anchor;
     bool outer_held = g_held;
     Stretch outer_stretch = g_stretch;
+    fcip::HudPlace place(ctx, name);
     if (In(name, kLeftWidgets)) g_anchor = 0.0f;
     if (In(name, kRightWidgets)) g_anchor = 1.0f;
     if (In(name, kLeftWidgets) || In(name, kRightWidgets) || In(name, kStayWidgets)) g_held = true;

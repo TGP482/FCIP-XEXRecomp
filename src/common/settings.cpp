@@ -122,6 +122,7 @@ void LoadSettings(const void* table) {
     Settings& s = Get();
     s.fov = std::clamp(t["fov"].value_or(s.fov), 45.0f, 140.0f);
     s.viewmodel_fov = std::clamp(t["viewmodel_fov"].value_or(s.viewmodel_fov), 45.0f, 140.0f);
+    s.pc_hud = t["pc_hud"].value_or(s.pc_hud);
     s.smaa = t["smaa"].value_or(s.smaa);
     s.taa = t["taa"].value_or(s.taa);
     s.fsr = t["fsr"].value_or(s.fsr);
@@ -175,6 +176,7 @@ void SaveSettings(void* table) {
     const Settings& s = Get();
     t.insert_or_assign("fov", double(s.fov));
     t.insert_or_assign("viewmodel_fov", double(s.viewmodel_fov));
+    t.insert_or_assign("pc_hud", s.pc_hud);
     t.insert_or_assign("smaa", s.smaa);
     t.insert_or_assign("taa", s.taa);
     t.insert_or_assign("fsr", s.fsr);
