@@ -1083,7 +1083,6 @@ private:
                  const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1);
     bool ResizeSwap();
     bool PickSwapFormat(bool hdr);
-    void UpdateHdrDisplay();
     bool Acquire(uint32_t& index);
     void BlitToSwap(PassSrc src, VkFormat fmt, uint32_t swizzle, uint32_t w, uint32_t h, const PassOut& out);
     void DrawFront(const xenos::TextureFetch& t, const PassOut& out);
@@ -1184,13 +1183,9 @@ private:
     VkDescriptorPool ui_pool_ = VK_NULL_HANDLE;
     bool ui_ready_ = false;
     // HDR10 output: the window's display, the output asked and in use, the frame and panel targets it draws first
-    ComPtr<IDXGIFactory2> factory_;  // tells the display's colour space and peak
-    HMONITOR hdr_mon_ = nullptr;
-    bool hdr_display_ = false;
+    HdrDisplay hdr_;
     bool hdr_want_ = false;
     bool hdr_out_ = false;
-    float peak_nits_ = kDefaultPeakNits;
-    float paper_nits_ = kDefaultPaperNits;
     PassTarget out_[2];
     // FCIP's passes: their pipelines by where their HLSL and entry names live and what they draw into, null for one
     // that failed
@@ -1491,7 +1486,6 @@ VulkanBackend::~VulkanBackend() {
 bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     guest_w_ = width;
     guest_h_ = height;
-    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) factory_ = nullptr;
     if (!LoadVulkan()) {
         LOGE("Vulkan: vulkan-1.dll not found");
         return false;
@@ -4302,7 +4296,7 @@ bool VulkanBackend::ResizeSwap() {
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
     if (!w || !h) return false;
     // Windows HDR on: HDR10 either way, SDR is encoded as Windows shows it rather than left to the driver
-    bool hdr = hdr_display_;
+    bool hdr = hdr_.on;
     bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_;
     if (!changed && hdr == hdr_want_) return true;
     vkDeviceWaitIdle(device_);
@@ -4330,24 +4324,6 @@ bool VulkanBackend::PickSwapFormat(bool hdr) {
     return true;
 }
 
-// the output the window's display has: a factory made before Windows HDR was switched no longer tells
-void VulkanBackend::UpdateHdrDisplay() {
-    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
-    if (!factory_ || (mon == hdr_mon_ && factory_->IsCurrent())) return;
-    hdr_mon_ = mon;
-    ComPtr<IDXGIFactory2> fresh;
-    if (!factory_->IsCurrent() && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh)))) factory_ = fresh;
-    ComPtr<IDXGIFactory4> f4;
-    DXGI_OUTPUT_DESC1 desc{};
-    bool found = SUCCEEDED(factory_.As(&f4)) && FindOutput(f4.Get(), mon, desc);
-    hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    bool known_peak = found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxPeakNits;
-    peak_nits_ = known_peak ? desc.MaxLuminance : kDefaultPeakNits;
-    paper_nits_ = SdrWhiteNits(mon);
-    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", hdr_display_ ? "on" : "off", peak_nits_,
-         paper_nits_);
-}
-
 bool VulkanBackend::Acquire(uint32_t& index) {
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, CurrentFrame().acquired, VK_NULL_HANDLE,
                                        &index);
@@ -4370,7 +4346,7 @@ void VulkanBackend::BlitToSwap(PassSrc src, VkFormat fmt, uint32_t swizzle, uint
     c.rect[3] = float(h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
-    if (uint32_t mode = std::min(fcip::Get().colour_blind, 3u)) {
+    if (uint32_t mode = std::min(app::Get().colour_blind, 3u)) {
         c.swizzle[1] = 1;
         std::array<float, 9> m = ColourBlindMatrix(mode);
         for (int row = 0; row < 3; row++) std::copy_n(m.data() + row * 3, 3, c.blind[row]);
@@ -4454,9 +4430,9 @@ void VulkanBackend::PresentHdr(const xenos::TextureFetch& t, const PassOut& bb) 
     ClearColor(out_[1].img, clear);
     DrawFront(t, Out(out_[0]));
     RenderUi(Out(out_[1]));
-    bool sdr = !fcip::Get().hdr_output;
-    float peak = sdr ? paper_nits_ : peak_nits_;
-    float p[8] = {paper_nits_, peak, sdr ? 1.0f : 0.0f};
+    bool sdr = !app::Get().hdr_output;
+    float peak = sdr ? hdr_.paper : hdr_.peak;
+    float p[8] = {hdr_.paper, peak, sdr ? 1.0f : 0.0f};
     FullPass(kHdrHlsl, "vs", "hdr10", bb, {Src(out_[0]), Src(out_[1])}, p);
 }
 
@@ -4501,7 +4477,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
     } else if (g_capture.exchange(false)) {
         StartCapture();
     }
-    UpdateHdrDisplay();
+    hdr_ = UpdateHdrDisplay();
     ShowFrame(t);
     latency::Submitted(latency_fence_, value_);
     presents_++;

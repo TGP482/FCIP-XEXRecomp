@@ -20,6 +20,7 @@
 #include "app/app.h"
 #include "common/custom_levels.h"
 #include "common/menu.h"
+#include "common/settings.h"
 #include "common/widgets.h"
 #include "core/log.h"
 #include "game/custom_campaign.h"

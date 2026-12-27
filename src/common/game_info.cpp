@@ -2,6 +2,7 @@
 #include <string_view>
 
 #include "app/app.h"
+#include "app/panel.h"
 #include "common/custom_levels.h"
 #include "common/input.h"
 #include "common/keys.h"
@@ -45,8 +46,15 @@ void Loaded() {
 }
 
 void Init() {
+    fcip::InitMenu();
     fcip::EnsureDisplay();
     if (fcip::g_editor_launch) fcip::g_editor_launch();
+}
+
+// the panel first: it holds START back for a moment to see if BACK follows, the keyboard's must not wait
+void Pad(int port, input::Pad& pad) {
+    app::panel::Pad(port, pad);
+    fcip::GamePad(port, pad);
 }
 
 bool TalkKey() { return fcip::keys::BindDown(fcip::keys::kPushToTalk); }
@@ -70,7 +78,7 @@ const app::GameInfo app::kGame = {
     .window = fcip::keys::WindowUp,
     .message = fcip::MenuMessage,
     .ui = fcip::DrawUi,
-    .pad = fcip::GamePad,
+    .pad = Pad,
     .rumble = fcip::GameRumble,
     .talk_key = TalkKey,
     .compiler_colours = {
@@ -82,4 +90,5 @@ const app::GameInfo app::kGame = {
         .lit_text = Argb(fcip::kText),
     },
     .languages = {app::kEnglish, app::kFrench, app::kGerman, app::kItalian, app::kSpanish},
+    .keyboard = true,
 };

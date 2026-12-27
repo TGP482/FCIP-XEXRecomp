@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <optional>
 #include <string_view>
@@ -47,6 +48,7 @@ struct OtherDisplay {
 };
 OtherDisplay g_other;
 bool g_display_loaded = false;
+std::atomic<uint32_t> g_revision{0};
 
 // the largest mode of the primary display within three quarters of its desktop
 app::Mode EditorWindowSize() {
@@ -99,6 +101,8 @@ Settings& Get() {
     return s;
 }
 
+uint32_t SettingsRevision() { return g_revision; }
+
 uint32_t WorldDistance() { return std::min(Get().draw_distance, kMaxWorldDistance); }
 
 void DefaultDisplay(app::Settings& s) {
@@ -116,12 +120,8 @@ void EnsureDisplay() {
 void LoadSettings(const void* table) {
     auto& t = *static_cast<const toml::table*>(table);
     Settings& s = Get();
-    s.monitor = t["monitor"].value_or(s.monitor);
     s.fov = std::clamp(t["fov"].value_or(s.fov), 45.0f, 140.0f);
     s.viewmodel_fov = std::clamp(t["viewmodel_fov"].value_or(s.viewmodel_fov), 45.0f, 140.0f);
-    s.fps_counter = t["fps_counter"].value_or(s.fps_counter);
-    s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
-    s.colour_blind = std::min(t["colour_blind"].value_or(s.colour_blind), 3u);
     s.smaa = t["smaa"].value_or(s.smaa);
     s.taa = t["taa"].value_or(s.taa);
     s.fsr = t["fsr"].value_or(s.fsr);
@@ -153,6 +153,7 @@ void LoadSettings(const void* table) {
     s.aim_acceleration = t["aim_acceleration"].value_or(s.aim_acceleration);
     s.vibration_strength = std::clamp(t["vibration_strength"].value_or(s.vibration_strength), 10u, 200u);
     s.skip_intros = t["skip_intros"].value_or(s.skip_intros);
+    s.loading_shaders = t["loading_shaders"].value_or(s.loading_shaders);
     s.gyro.enabled = t["gyro_aiming"].value_or(s.gyro.enabled);
     s.gyro.sensitivity = std::clamp(t["gyro_sensitivity"].value_or(s.gyro.sensitivity), 0.1f, 5.0f);
     s.gyro.axis = std::min(t["gyro_axis"].value_or(s.gyro.axis), uint32_t(gyro::kWorld));
@@ -160,24 +161,19 @@ void LoadSettings(const void* table) {
     s.gyro.button_mode = std::min(t["gyro_button_mode"].value_or(s.gyro.button_mode), uint32_t(gyro::kToggle));
     uint32_t last_button = uint32_t(std::size(gyro::kButtonNames) - 1);
     s.gyro.recenter_button = std::min(t["gyro_recenter_button"].value_or(s.gyro.recenter_button), last_button);
-    if (diag::kDebug) {
-        s.invincible = t["invincibility"].value_or(s.invincible);
-        s.noclip = t["noclip"].value_or(s.noclip);
-    }
+    s.invincible = t["invincibility"].value_or(s.invincible);
+    s.noclip = t["noclip"].value_or(s.noclip);
     s.profile = t["profile"].value_or(s.profile);
     LoadDisplay(t);
     keys::Load(table);
 }
 
 void SaveSettings(void* table) {
+    g_revision++;
     auto& t = *static_cast<toml::table*>(table);
     const Settings& s = Get();
-    t.insert_or_assign("monitor", s.monitor);
     t.insert_or_assign("fov", double(s.fov));
     t.insert_or_assign("viewmodel_fov", double(s.viewmodel_fov));
-    t.insert_or_assign("fps_counter", s.fps_counter);
-    t.insert_or_assign("hdr_output", s.hdr_output);
-    t.insert_or_assign("colour_blind", int64_t(s.colour_blind));
     t.insert_or_assign("smaa", s.smaa);
     t.insert_or_assign("taa", s.taa);
     t.insert_or_assign("fsr", s.fsr);
@@ -212,6 +208,7 @@ void SaveSettings(void* table) {
     t.insert_or_assign("aim_acceleration", s.aim_acceleration);
     t.insert_or_assign("vibration_strength", int64_t(s.vibration_strength));
     t.insert_or_assign("skip_intros", s.skip_intros);
+    t.insert_or_assign("loading_shaders", s.loading_shaders);
     t.insert_or_assign("gyro_aiming", s.gyro.enabled);
     t.insert_or_assign("gyro_sensitivity", double(s.gyro.sensitivity));
     t.insert_or_assign("gyro_axis", int64_t(s.gyro.axis));

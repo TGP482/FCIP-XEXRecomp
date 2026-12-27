@@ -592,7 +592,6 @@ private:
                  const D3D11_VIEWPORT& vp, const RECT& scissor);
     void ResizeSwap();
     bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
-    void UpdateHdrDisplay();
     void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
                     ID3D11RenderTargetView* rtv);
     void DrawFront(const xenos::TextureFetch& t, ID3D11RenderTargetView* rtv);
@@ -752,12 +751,9 @@ private:
     std::array<uint16_t, 3 * 256> ramp_{};
     bool ramp_dirty_ = false;
     ComPtr<ID3D11ShaderResourceView> gamma_lut_;
-    HMONITOR hdr_mon_ = nullptr;
-    bool hdr_display_ = false;
+    HdrDisplay hdr_;
     bool hdr_want_ = false;
     bool hdr_out_ = false;
-    float peak_nits_ = kDefaultPeakNits;
-    float paper_nits_ = kDefaultPaperNits;
     // motion vectors: as the scene's draws wrote them, then completed by reprojecting the depth where none did
     struct Motion {
         bool open = false;    // between kClearMotionBegin and the scene's end
@@ -2630,7 +2626,7 @@ void D3D11Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    bool hdr = hdr_display_ && fcip::Get().hdr_output;
+    bool hdr = hdr_.on && app::Get().hdr_output;
     if (w == swap_w_ && h == swap_h_ && hdr == hdr_want_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     bb_rtv_.Reset();
@@ -2658,24 +2654,6 @@ bool D3D11Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DX
     return SUCCEEDED(swap3->SetColorSpace1(space));
 }
 
-// the output the window's display has: a factory made before Windows HDR was switched no longer tells
-void D3D11Backend::UpdateHdrDisplay() {
-    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
-    if (mon == hdr_mon_ && factory_->IsCurrent()) return;
-    hdr_mon_ = mon;
-    ComPtr<IDXGIFactory2> fresh;
-    if (!factory_->IsCurrent() && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh)))) factory_ = fresh;
-    ComPtr<IDXGIFactory4> f4;
-    DXGI_OUTPUT_DESC1 desc{};
-    bool found = SUCCEEDED(factory_.As(&f4)) && FindOutput(f4.Get(), mon, desc);
-    hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    bool known_peak = found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxPeakNits;
-    peak_nits_ = known_peak ? desc.MaxLuminance : kDefaultPeakNits;
-    paper_nits_ = SdrWhiteNits(mon);
-    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", hdr_display_ ? "on" : "off", peak_nits_,
-         paper_nits_);
-}
-
 // the frame over its box in the window (FrameBox), bars around it; SMAA first, the colour blind mode with it
 void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h,
                               ID3D11RenderTargetView* rtv) {
@@ -2688,7 +2666,7 @@ void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, u
     c.rect[3] = float(h);
     c.opts[0] = 1;
     c.swizzle[0] = swizzle;
-    if (uint32_t mode = std::min(fcip::Get().colour_blind, 3u)) {
+    if (uint32_t mode = std::min(app::Get().colour_blind, 3u)) {
         c.swizzle[1] = 1;
         std::array<float, 9> m = ColourBlindMatrix(mode);
         for (int row = 0; row < 3; row++) std::copy_n(m.data() + row * 3, 3, c.blind[row]);
@@ -2772,7 +2750,7 @@ void D3D11Backend::PresentHdr(const xenos::TextureFetch& t) {
     ctx_->ClearRenderTargetView(out_[1].rtv.Get(), clear);
     DrawFront(t, out_[0].rtv.Get());
     RenderUi(out_[1].rtv.Get());
-    float p[8] = {paper_nits_, peak_nits_};
+    float p[8] = {hdr_.paper, hdr_.peak};
     FullPass(kHdrHlsl, "vs", "hdr10", bb_rtv_.Get(), swap_w_, swap_h_, {out_[0].srv.Get(), out_[1].srv.Get()}, p);
 }
 
@@ -2804,7 +2782,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     } else if (g_capture.exchange(false)) {
         StartCapture();
     }
-    UpdateHdrDisplay();
+    hdr_ = UpdateHdrDisplay();
     ResizeSwap();
     Unmap();
     ShowFrame(t);

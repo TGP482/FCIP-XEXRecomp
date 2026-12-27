@@ -357,6 +357,8 @@ void BeginCapture() {
     g_capture = 1;
 }
 
+void EndCapture() { g_capture = 0; }
+
 bool Capturing() { return g_capture == 1; }
 
 int Captured() {

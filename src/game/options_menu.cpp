@@ -6,9 +6,11 @@
 #include <string>
 #include <vector>
 
+#include "app/panel.h"
 #include "common/custom_levels.h"
 #include "common/keys.h"
 #include "common/menu.h"
+#include "common/settings.h"
 #include "common/widgets.h"
 #include "core/log.h"
 #include "game/achievement_icons.h"
@@ -317,7 +319,7 @@ void ListRows() {
         return;
     }
     for (size_t i = size_t(g_native.section) + 1; i < page.size() && !SectionEnd(page[i]); i++) {
-        if (!rows::PanelOnly(page[i])) g_native.rows.push_back(&page[i]);
+        g_native.rows.push_back(&page[i]);
     }
 }
 
@@ -747,7 +749,7 @@ const bool g_tick = (g_menu_tick = NativeTick, true);
 void OpenNative(PPCContext& ctx, uint8_t* base, uint32_t page, int mode, PPCFunc* press) {
     uint32_t control = FindWidget(page, kCrcControlSetup);
     if (!control) {
-        if (mode != kAchievementsPage) OpenMenuPage(mode);
+        if (mode != kAchievementsPage) app::panel::OpenPage(mode);
         return;
     }
     g_pending = mode;

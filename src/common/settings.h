@@ -12,12 +12,8 @@ struct Settings;
 namespace fcip {
 
 struct Settings {
-    std::string monitor;  // its device name, \\.\DISPLAY2; empty the primary
     float fov = 90.0f;  // true horizontal degrees, 45 to 140
     float viewmodel_fov = 90.0f;  // the weapon and arms on the same measure, 90 keeps the game's
-    bool fps_counter = false;
-    bool hdr_output = true;  // HDR10 on a display with Windows HDR on
-    uint32_t colour_blind = 0;  // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool smaa = false;          // over the finished frame, HUD included; combines with MSAA
     bool taa = false;           // temporal anti aliasing in place of MSAA, at the render resolution
     bool fsr = false;           // AMD FSR in place of MSAA, the render resolution its input
@@ -46,6 +42,7 @@ struct Settings {
     bool aim_acceleration = true;  // the stick's turn speeds up while held at full tilt, as the game
     uint32_t vibration_strength = 100;  // percent of the game's rumble, 10 to 200
     bool skip_intros = false;      // the logo, the branding plate and the intro movie
+    bool loading_shaders = true;   // level loading screens hold until the shaders are compiled, else async
     gyro::Settings gyro;           // the controller's gyro turns the view, beside the right stick
     bool invincible = false;
     bool noclip = false;  // the noclip key flies the player
@@ -53,6 +50,7 @@ struct Settings {
 };
 
 Settings& Get();
+uint32_t SettingsRevision();  // counts every save, from the panel or the game's menus
 
 // FSR or TAA: the camera's pass drawn jittered, with motion vectors
 inline bool Temporal() { return Get().fsr || Get().taa; }

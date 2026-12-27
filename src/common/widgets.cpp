@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <mutex>
 
+#include "app/panel.h"
 #include "common/menu.h"
 #include "common/translations.h"
 #include "core/log.h"
@@ -71,7 +72,7 @@ bool EnsureText() {
 // big endian UTF-16 (the setter measures it with wcslen); units written, the terminator included
 // our text in the game's language
 uint32_t WriteUtf16(uint32_t addr, const char* text) {
-    std::u16string wide = Utf16(Translate(text));
+    std::u16string wide = Utf16(app::panel::Translate(text));
     uint32_t n = std::min<uint32_t>(uint32_t(wide.size()), kTextUnits - 1);
     for (uint32_t i = 0; i < n; i++) kernel::W16(addr + i * 2, wide[i]);
     kernel::W16(addr + n * 2, 0);

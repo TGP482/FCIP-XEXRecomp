@@ -11,6 +11,7 @@ struct PPCContext;
 
 namespace fcip {
 
+// the first four as the panel has them
 constexpr int kSettingsPage = 0;
 constexpr int kKeyboardPage = 1;
 constexpr int kControllerPage = 2;
@@ -18,11 +19,9 @@ constexpr int kDebugPage = 3;
 constexpr int kAchievementsPage = 4;  // the game's menus only
 
 bool MenuOpen();
-void ToggleMenu();
-void OpenMenuPage(int page);
-uint32_t SettingsRevision();  // counts every change, from the panel or the game's menus
 
 // GameInfo hooks
+void InitMenu();
 void DrawUi(double fps);
 bool MenuMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
 
@@ -49,7 +48,7 @@ bool SkippableMovie();
 
 namespace rows {
 
-enum class Kind : uint8_t { Heading, Value, Bind, Level, Defaults, Text, Achievement };
+enum class Kind : uint8_t { Heading, Value, Bind, Level, Defaults, Achievement };
 
 struct Row {
     Kind kind;
@@ -59,7 +58,6 @@ struct Row {
 };
 
 std::span<const Row> Page(int page);
-bool PanelOnly(const Row& row);  // on F10 only: typed text, the microphone and push to talk
 // any thread: the value as shown, stepped first when step is not zero
 std::string Text(const Row& row, int step = 0);
 // any thread: the row's values as a list, empty when it only steps; current is the one set

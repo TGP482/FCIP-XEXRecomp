@@ -50,6 +50,7 @@ bool TypingUpper();  // Caps Lock against Shift as of the last key
 
 // the next key or mouse button pressed goes to Captured() instead of the game; Escape cancels
 void BeginCapture();
+void EndCapture();  // without one
 bool Capturing();
 // once: the key, -1 cancelled, 0 still waiting
 int Captured();

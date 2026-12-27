@@ -5,9 +5,7 @@
 
 namespace fcip {
 
-// each phrase with an entry, the longest from each word start, translated; the rest kept, and all of it in English.
-// UTF-8 in and out
-std::string Translate(std::string_view english);
+void AddPhrases();  // to those the panel has, app::panel::Translate then knows both
 // UTF-8 as the game's UTF-16
 std::u16string Utf16(std::string_view utf8);
 

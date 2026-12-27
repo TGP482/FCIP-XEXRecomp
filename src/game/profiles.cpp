@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "app/panel.h"
 #include "common/settings.h"
 #include "common/translations.h"
 #include "core/log.h"
@@ -285,7 +286,7 @@ bool CheckName(PPCContext& ctx, const std::string& name, uint32_t self) {
     const char* refusal = nullptr;
     if (!NameAllowed(name)) refusal = kNameRefused;
     else if (NameTaken(name, self)) refusal = kNameTaken;
-    if (refusal) fcip::keyboard::SetInfo(ctx, GuestText(1, fcip::Translate(refusal)));
+    if (refusal) fcip::keyboard::SetInfo(ctx, GuestText(1, app::panel::Translate(refusal)));
     return !refusal;
 }
 
@@ -324,7 +325,7 @@ bool OnNewName(PPCContext& ctx, uint32_t text, uint32_t length) {
 
 bool AskName(PPCContext& ctx, fcip::keyboard::Accept accept, bool can_back) {
     uint32_t start = GuestText(0, kDefaultName);
-    uint32_t info = GuestText(1, fcip::Translate(kCreateTitle));
+    uint32_t info = GuestText(1, app::panel::Translate(kCreateTitle));
     return fcip::keyboard::Open(ctx, start, info, kMaxName, accept, can_back);
 }
 

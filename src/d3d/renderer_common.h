@@ -26,15 +26,6 @@
 
 namespace gpu {
 
-constexpr float kDefaultPaperNits = 200.0f;
-constexpr float kDefaultPeakNits = 1000.0f;
-constexpr float kMaxPeakNits = 4000.0f;  // brighter is a display without calibration reporting PQ's 10000
-
-// the DXGI output on monitor mon
-bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
-// Windows' SDR content brightness on monitor mon, in nits
-float SdrWhiteNits(HMONITOR mon);
-
 constexpr float kNoMotion = 32768;  // the drawn motion's clear, and an unmatched draw's: the depth is reprojected there
 
 // render thread: until the build threads are done with a draw's shader, which take every spare core meanwhile

@@ -1,4 +1,4 @@
-// the options panel on F10
+// the settings' rows, for the game's own menus and what the panel on F10 lacks
 #include "common/menu.h"
 
 #include <algorithm>
@@ -23,34 +23,29 @@
 #include <imgui.h>
 
 #include "app/app.h"
+#include "app/panel.h"
 #include "audio/xaudio2.h"
 #include "common/custom_levels.h"
 #include "common/gyro.h"
 #include "common/input.h"
 #include "common/keys.h"
-#include "common/monitor.h"
 #include "common/panel_colors.h"
 #include "common/settings.h"
 #include "common/translations.h"
-#include "core/diag.h"
 #include "core/input.h"
 #include "d3d/fsr.h"
 #include "d3d/occlusion.h"
 #include "gpu/backend.h"
-#include "xam/voice.h"
 
 namespace fcip {
 
 namespace {
 
+namespace panel = app::panel;
 using rows::Kind;
 using rows::Row;
 
-std::atomic<bool> g_open{false};
-std::atomic<uint32_t> g_revision{0};
 std::atomic<bool> g_editor_mouse{false};  // the editor's desktop UI takes the mouse
-
-constexpr uint32_t kHostApplyDisplay = WM_APP + 1;  // main.cpp's kApplyDisplay
 
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
@@ -147,8 +142,8 @@ enum RowId {
     kGyroButton, kGyroButtonMode, kGyroCalibrate, kColourBlind, kAntiAliasing, kFrameGeneration, kSmaa, kAmbientOcclusion,
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
-    kPadHoldAim, kGyroRecenter, kJoinIp, kPlayer1, kPlayer2, kPlayer3, kPlayer4, kMicrophone, kPushToTalk,
-    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer
+    kPadHoldAim, kGyroRecenter, kPlayer1, kPlayer2, kPlayer3, kPlayer4,
+    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer, kShaderCompilation
 };
 
 constexpr Row kSettingsRows[] = {
@@ -166,7 +161,7 @@ constexpr Row kSettingsRows[] = {
      "Caps the frame rate to your monitor's refresh rate or a custom value, or removes the cap"},
     {Kind::Value, kFpsCounter, "FPS COUNTER", "Displays the frame rate on screen"},
     {Kind::Value, kColourBlind, "COLOUR BLIND MODE", "Adjusts the colours for protanopia, deuteranopia or tritanopia"},
-    {Kind::Heading, -1, "GRAPHICS", "Renderer, ambient occlusion, antialiasing, texture filtering, shadows, draw distance, global illumination, fog, clouds, caustics, ocean and frame generation"},
+    {Kind::Heading, -1, "GRAPHICS", "Renderer, ambient occlusion, antialiasing, texture filtering, shadows, draw distance, global illumination, fog, clouds, caustics, ocean, frame generation and shader compilation"},
     {Kind::Value, kRenderer, "RENDERER",
      "The graphics API the game draws with, switched as it runs, the best one for your PC is picked by default"},
     {Kind::Value, kAmbientOcclusion, "AMBIENT OCCLUSION",
@@ -193,17 +188,15 @@ constexpr Row kSettingsRows[] = {
      "Xbox 360 keeps the game's own ocean, Original Xbox mirrors the sky and shore over it like the original Xbox game"},
     {Kind::Value, kFrameGeneration, "FRAME GENERATION",
      "Generates one, two or three frames between each two rendered ones (2X, 3X or 4X) with AMD FSR Frame Generation"},
-    {Kind::Heading, -1, "GENERAL", "Intros, pausing in the background, language, audio output, the online join address and voice chat"},
+    {Kind::Value, kShaderCompilation, "SHADER COMPILATION",
+     "Compiles shaders on the loading screens, or asynchronously in the background as you play"},
+    {Kind::Heading, -1, "GENERAL", "Intros, pausing in the background, language and audio output"},
     {Kind::Value, kSkipIntros, "SKIP INTROS", "Skips the Ubisoft logo, the branding plate and the intro movie"},
     {Kind::Value, kPauseOnFocusLoss, "PAUSE ON FOCUS LOSS",
      "Pauses the game and its sound while the window is in the background or minimized, never in a network game"},
     {Kind::Value, kLanguage, "LANGUAGE", "The game's language, automatic follows the Windows display language"},
     {Kind::Value, kAudioOutput, "AUDIO OUTPUT",
      "Mono, stereo or 5.1 surround, automatic follows the speakers set up in Windows"},
-    {Kind::Text, kJoinIp, "ONLINE JOIN IP",
-     "The IP address or name of a host past your network, which the system link game search also asks"},
-    {Kind::Value, kMicrophone, "MICROPHONE", "The recording device voice chat uses, the Windows default or one by name"},
-    {Kind::Value, kPushToTalk, "PUSH TO TALK", "Sends your voice only while the push to talk key is held"},
     {Kind::Heading, -1, "INPUT DEVICES", "The keyboard and mouse or controller each player uses"},
     {Kind::Value, kPlayer1, "PLAYER 1", "The keyboard and mouse or controller player 1 uses"},
     {Kind::Value, kPlayer2, "PLAYER 2", "The keyboard and mouse or controller player 2 uses"},
@@ -321,16 +314,8 @@ constexpr Row kControllerRows[] = {
 
 bool DisplayRow(int id) { return id == kMonitor || id == kDisplayMode || id == kResolution; }
 
-std::string g_display_monitor;  // the held monitor, beside the held display settings
-
-// the monitor setting beside s: the held one beside the held display settings
-std::string& MonitorSetting(const app::Settings& s) {
-    if (&s == &app::Get()) return Get().monitor;
-    return g_display_monitor;
-}
-
 // the setting's monitor in the list, the primary's index when it is not connected
-int MonitorIndex(const std::vector<Display>& list, const std::string& monitor) {
+int MonitorIndex(const std::vector<app::Monitor>& list, const std::string& monitor) {
     int primary = 0;
     for (size_t i = 0; i < list.size(); i++) {
         if (list[i].device == monitor) return int(i);
@@ -361,16 +346,12 @@ std::vector<app::Mode> Modes(const std::string& monitor) {
 // the mode shown on the setting's monitor, stepped first; its desktop mode is kept as 0, which follows the desktop
 app::Mode StepResolution(app::Settings& s, int step) {
     static std::map<std::string, std::vector<app::Mode>> cache;
-    std::vector<Display> monitors = Displays();
-    std::string device;  // the primary when the setting's monitor is not connected
-    app::Mode desktop = app::Desktop();
-    if (!monitors.empty()) {
-        const Display& d = monitors[size_t(MonitorIndex(monitors, MonitorSetting(s)))];
-        device = d.device;
-        desktop = d.desktop;
-    }
-    auto [it, fresh] = cache.try_emplace(device);
-    if (fresh) it->second = Modes(device);
+    std::vector<app::Monitor> monitors = app::Monitors();
+    // the primary when the setting's monitor is not connected
+    const app::Monitor& monitor = monitors[size_t(MonitorIndex(monitors, s.monitor))];
+    app::Mode desktop = monitor.desktop;
+    auto [it, fresh] = cache.try_emplace(monitor.device);
+    if (fresh) it->second = Modes(monitor.device);
     const std::vector<app::Mode>& modes = it->second;
     app::Mode m = s.width && s.height ? app::Mode{s.width, s.height} : desktop;
     int i = 0;
@@ -388,16 +369,12 @@ app::Mode StepResolution(app::Settings& s, int step) {
 
 // the monitor shown, stepped first; another monitor starts on its own desktop mode
 void StepMonitor(int step, app::Settings& s, char (&text)[64]) {
-    std::vector<Display> list = Displays();
-    if (list.empty()) {
-        std::snprintf(text, sizeof(text), "PRIMARY");
-        return;
-    }
-    int current = MonitorIndex(list, MonitorSetting(s));
+    std::vector<app::Monitor> list = app::Monitors();
+    int current = MonitorIndex(list, s.monitor);
     int i = StepIndex(current, step, int(list.size()));
-    const Display& d = list[size_t(i)];
+    const app::Monitor& d = list[size_t(i)];
     if (step && i != current) {
-        MonitorSetting(s) = d.device;
+        s.monitor = d.primary ? "" : d.device;
         s.width = 0;
         s.height = 0;
     }
@@ -416,8 +393,6 @@ bool* ToggleFlag(int id) {
         case kPadHoldAim: return &g.pad_hold_aim;
         case kAimAcceleration: return &g.aim_acceleration;
         case kSkipIntros: return &g.skip_intros;
-        case kFpsCounter: return &g.fps_counter;
-        case kHdrOutput: return &g.hdr_output;
         case kSmaa: return &g.smaa;
         case kGyroAiming: return &g.gyro.enabled;
         case kBlur: return &g.blur;
@@ -684,19 +659,21 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             Flip(s.vsync, step);
             std::snprintf(text, sizeof(text), "%s", OnOff(s.vsync));
             break;
+        case kFpsCounter:
+            Flip(s.fps_counter, step);
+            std::snprintf(text, sizeof(text), "%s", OnOff(s.fps_counter));
+            break;
+        case kHdrOutput:
+            Flip(s.hdr_output, step);
+            std::snprintf(text, sizeof(text), "%s%s", OnOff(s.hdr_output),
+                          s.hdr_output && !gpu::HdrOn() ? " (NOT SUPPORTED)" : "");
+            break;
         case kPauseOnFocusLoss:
             Flip(s.pause_on_focus_loss, step);
             std::snprintf(text, sizeof(text), "%s", OnOff(s.pause_on_focus_loss));
             break;
         case kLanguage:
             StepLanguage(s, step, text);
-            break;
-        case kPushToTalk:
-            Flip(s.push_to_talk, step);
-            std::snprintf(text, sizeof(text), "%s", OnOff(s.push_to_talk));
-            break;
-        case kMicrophone:
-            std::snprintf(text, sizeof(text), "%s", s.microphone.empty() ? "SYSTEM DEFAULT" : s.microphone.c_str());
             break;
         case kMaxFps: {
             uint32_t cap = kFpsCaps[StepTable(kFpsCaps, s.fps_cap, step)];
@@ -721,7 +698,7 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             std::snprintf(text, sizeof(text), "%s", kAnisoNames[StepTable(kAnisoValues, s.aniso, step)]);
             break;
         case kColourBlind:
-            StepName(Get().colour_blind, kColourBlindNames, step, text);
+            StepName(s.colour_blind, kColourBlindNames, step, text);
             break;
         case kShadowFilter:
             StepName(Get().shadow_filter, kShadowFilterNames, step, text);
@@ -747,6 +724,10 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
         case kCaustics:
             Flip(Get().caustics, step);
             std::snprintf(text, sizeof(text), "%s", OnOff(Get().caustics, false));
+            break;
+        case kShaderCompilation:
+            Flip(Get().loading_shaders, step);
+            std::snprintf(text, sizeof(text), "%s", Get().loading_shaders ? "LOADING SCREENS" : "ASYNC");
             break;
         case kOceanReflection:
             StepName(Get().ocean_reflection, kOceanReflectionNames, step, text);
@@ -784,7 +765,6 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
 }
 
 void Changed(bool display) {
-    g_revision++;
     if (display) app::ApplyDisplay();
     audio::SetOutputMode(app::Get().audio_output);
     app::Save();
@@ -819,27 +799,14 @@ void CopyPadSettings(Settings& to, const Settings& from) {
     to.gyro = from.gyro;
 }
 
-void RestoreDefaults(int page) {
-    if (page == kDebugPage) {
-        Get().invincible = false;
-        Get().noclip = false;
-        Changed(false);
-        return;
-    }
-    if (page == kKeyboardPage) {
-        CopyMouseSettings(Get(), Settings{});
-        keys::ResetBinds();
-        Changed(false);
-        return;
-    }
-    if (page == kControllerPage) {
-        CopyPadSettings(Get(), Settings{});
-        Changed(false);
-        return;
-    }
+void RestoreSettings() {
     const app::Settings def;
     app::Settings& s = app::Get();
     DefaultDisplay(s);
+    s.monitor = def.monitor;
+    s.hdr_output = def.hdr_output;
+    s.fps_counter = def.fps_counter;
+    s.colour_blind = def.colour_blind;
     s.renderer = def.renderer;
     s.render_percent = def.render_percent;
     s.vsync = def.vsync;
@@ -861,6 +828,27 @@ void RestoreDefaults(int page) {
     Get().invincible = keep.invincible;
     Get().noclip = keep.noclip;
     Get().profile = keep.profile;  // not a setting; empty opens the first start's profile popup
+}
+
+void RestoreDefaults(int page) {
+    if (page == kDebugPage) {
+        Get().invincible = false;
+        Get().noclip = false;
+        Changed(false);
+        return;
+    }
+    if (page == kKeyboardPage) {
+        CopyMouseSettings(Get(), Settings{});
+        keys::ResetBinds();
+        Changed(false);
+        return;
+    }
+    if (page == kControllerPage) {
+        CopyPadSettings(Get(), Settings{});
+        Changed(false);
+        return;
+    }
+    RestoreSettings();
     Changed(true);
 }
 
@@ -872,398 +860,143 @@ std::string BindText(int action) {
 
 // Panel
 
-void Section(const char* title) {
-    float em = ImGui::GetFontSize();
-    ImGui::Dummy(ImVec2(0, em * 0.5f));
-    ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
-    ImGui::TextUnformatted(Translate(title).c_str());
-    ImGui::PopStyleColor();
-    ImGui::Separator();
-    ImGui::Dummy(ImVec2(0, em * 0.2f));
+void DrawValue(const Row& r) {
+    if (int step = panel::OptionRow(r.label, RowText(r.id, 0).c_str())) RowText(r.id, step);
 }
 
-constexpr float kValueEms = 12.0f;  // the value column's width
-
-// label left, arrows and value right, the row is the only nav stop
-int OptionRow(const char* label, const char* value) {
-    const ImGuiStyle& style = ImGui::GetStyle();
-    float em = ImGui::GetFontSize();
-    float row_w = ImGui::GetContentRegionAvail().x;
-    float row_h = ImGui::GetFrameHeight();
-    float value_w = em * kValueEms;
-    float block_w = row_h * 2 + value_w + style.ItemSpacing.x * 2;
-    float row_x = ImGui::GetCursorPosX();
-    float row_y = ImGui::GetCursorPosY();
-    ImGui::PushID(label);
-    int step = 0;
-    ImGui::Selectable("##row", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(row_w, row_h));
-    if (ImGui::IsItemFocused()) {
-        ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                                                  ImGui::GetColorU32(ImGuiCol_Header));
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft)) step = -1;
-        if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight)) step = 1;
+// the settings page's rows from one to another
+void DrawSettings(RowId first, RowId last) {
+    bool within = false;
+    for (const Row& r : kSettingsRows) {
+        within |= r.id == first;
+        if (within) DrawValue(r);
+        if (r.id == last) return;
     }
-    ImGui::SetCursorPos(ImVec2(row_x + style.ItemInnerSpacing.x, row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Translate(label).c_str());
-    ImGui::PushItemFlag(ImGuiItemFlags_NoNav | ImGuiItemFlags_ButtonRepeat, true);  // held arrows keep stepping
-    float block_x = row_x + row_w - block_w;
-    ImGui::SetCursorPos(ImVec2(block_x, row_y));
-    if (ImGui::ArrowButton("##dec", ImGuiDir_Left)) step = -1;
-    float value_x = block_x + row_h + style.ItemSpacing.x;
-    std::string shown = Translate(value);
-    float pad = (value_w - ImGui::CalcTextSize(shown.c_str()).x) * 0.5f;
-    ImGui::SetCursorPos(ImVec2(value_x + std::max(pad, 0.0f), row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(shown.c_str());
-    ImGui::SetCursorPos(ImVec2(value_x + value_w + style.ItemSpacing.x, row_y));
-    if (ImGui::ArrowButton("##inc", ImGuiDir_Right)) step = 1;
-    ImGui::PopItemFlag();
-    ImGui::PopID();
-    // an item, not a cursor move, so the child window grows to the row
-    ImGui::SetCursorPos(ImVec2(row_x, row_y));
-    ImGui::Dummy(ImVec2(row_w, row_h));
-    return step;
-}
-
-// a row whose value is one widget across OptionRow's arrows and value
-struct WideRow {
-    float x, y, w, h;
-};
-
-// the label left, the cursor where the arrows would start at their width
-WideRow BeginWideRow(const char* label) {
-    const ImGuiStyle& style = ImGui::GetStyle();
-    float row_w = ImGui::GetContentRegionAvail().x;
-    WideRow r{ImGui::GetCursorPosX(), ImGui::GetCursorPosY(), row_w, ImGui::GetFrameHeight()};
-    float block_w = r.h * 2 + ImGui::GetFontSize() * kValueEms + style.ItemSpacing.x * 2;
-    ImGui::PushID(label);
-    ImGui::SetCursorPos(ImVec2(r.x + style.ItemInnerSpacing.x, r.y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Translate(label).c_str());
-    ImGui::SetCursorPos(ImVec2(r.x + r.w - block_w, r.y));
-    ImGui::SetNextItemWidth(block_w);
-    return r;
-}
-
-void EndWideRow(const WideRow& r) {
-    ImGui::PopID();
-    ImGui::SetCursorPos(ImVec2(r.x, r.y));
-    ImGui::Dummy(ImVec2(r.w, r.h));
-}
-
-// a drop-down list of the player's choices: stepping through them would hand devices between players on the way
-void PlayerRow(const Row& r) {
-    app::Settings& s = app::Get();
-    int player = PlayerOf(r.id);
-    WideRow box = BeginWideRow(r.label);
-    // opaque: the rows under the list showed through
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(kPanelBg.x, kPanelBg.y, kPanelBg.z, 1.0f));
-    if (ImGui::BeginCombo("##device", Translate(PortText(s.players[player])).c_str())) {
-        for (const app::Port& c : PlayerList(s, player)) {
-            bool current = SamePort(c, s.players[player]);
-            bool picked = ImGui::Selectable(Translate(ChoiceText(s, player, c)).c_str(), current) && !current;
-            if (picked && SetPlayer(s.players, player, c)) Changed(false);
-            if (current) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::PopStyleColor();
-    EndWideRow(box);
-}
-
-// a drop-down list of the recording devices, read as it opens; a picked device that is gone stays listed
-void MicrophoneRow(const Row& r) {
-    static std::vector<std::string> devices;
-    app::Settings& s = app::Get();
-    WideRow box = BeginWideRow(r.label);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(kPanelBg.x, kPanelBg.y, kPanelBg.z, 1.0f));
-    if (ImGui::BeginCombo("##device", Translate(RowText(kMicrophone, 0)).c_str())) {
-        if (ImGui::IsWindowAppearing()) devices = xam::Microphones();
-        std::vector<std::string> list = devices;
-        list.insert(list.begin(), std::string());
-        bool gone = !s.microphone.empty() && std::find(devices.begin(), devices.end(), s.microphone) == devices.end();
-        if (gone) list.push_back(s.microphone);
-        for (const std::string& name : list) {
-            bool current = name == s.microphone;
-            std::string text = name.empty() ? "SYSTEM DEFAULT" : name;
-            if (current && gone) text += "  (UNPLUGGED)";
-            if (ImGui::Selectable(Translate(text).c_str(), current) && !current) {
-                s.microphone = name;
-                Changed(false);
-            }
-            if (current) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::PopStyleColor();
-    EndWideRow(box);
 }
 
 // typed where the arrows and value sit, saved as each key changes it; ONLINE JOIN IP on the menus sets it too
-void JoinRow(const Row& r) {
+void DrawJoinIp() {
     static char join[64] = {};
     static std::string shown;
     if (shown != app::Get().join_ip) {
         shown = app::Get().join_ip;
         std::snprintf(join, sizeof(join), "%s", shown.c_str());
     }
-    WideRow box = BeginWideRow(r.label);
-    if (ImGui::InputText("##text", join, sizeof(join))) {
+    panel::RowBox box = panel::MeasureRow();
+    panel::RowLabel(box, "ONLINE JOIN IP");
+    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - box.block_w, box.row_y));
+    ImGui::SetNextItemWidth(box.block_w);
+    if (ImGui::InputText("##join", join, sizeof(join))) {
         app::Get().join_ip = join;
         shown = join;
         Changed(false);
     }
-    EndWideRow(box);
+    panel::ItemFocused();
+    panel::EndRow(box);
 }
-
-const char* const kPages[] = {"RECOMP SETTINGS", "MOUSE AND KEYBOARD", "CONTROLLER", "DEBUG"};
-
-// the debug page is default.xex's only, in debug builds
-int PageCount() { return diag::kDebug && g_load_level ? int(std::size(kPages)) : kDebugPage; }
 
 // the bind row waiting for a key, -1 when idle, and its box: 0 the key, 1 the alternate
 int g_capture = -1;
 int g_capture_slot = 0;
+int g_capture_done = 0;    // frame it ended, the button that bound must not start another
+int g_binds_drawn = 0;     // frame
+bool g_key_boxed = false;  // a box with a key in it is under the mouse or focused
 
 constexpr float kKeyBoxEms = 10.0f;  // a key box's width, two to a row
 
-// label left, a box per key right, ending where the other rows' values do; Enter or a click on a box starts its
-// capture, a right click or Delete on it clears it
-void BindRow(const Row& r) {
-    const ImGuiStyle& style = ImGui::GetStyle();
-    float em = ImGui::GetFontSize();
-    float row_w = ImGui::GetContentRegionAvail().x;
-    float row_h = ImGui::GetFrameHeight();
-    float row_x = ImGui::GetCursorPosX();
-    float row_y = ImGui::GetCursorPosY();
-    float value_end = row_x + row_w - row_h - style.ItemSpacing.x;
-    float box_w = em * kKeyBoxEms;
-    ImGui::PushID(r.label);
-    ImGui::SetCursorPos(ImVec2(row_x + style.ItemInnerSpacing.x, row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(Translate(r.label).c_str());
-    for (int slot = 0; slot < 2; slot++) {
-        float x = value_end - float(2 - slot) * box_w - float(1 - slot) * style.ItemSpacing.x;
-        ImGui::SetCursorPos(ImVec2(x, row_y));
-        ImGui::PushID(slot);
-        bool capturing = g_capture == r.id && g_capture_slot == slot;
-        if (ImGui::InvisibleButton("##key", ImVec2(box_w, row_h)) && g_capture < 0) {
-            g_capture = r.id;
-            g_capture_slot = slot;
-            keys::BeginCapture();
-        }
-        bool clear = ImGui::IsItemClicked(ImGuiMouseButton_Right) ||
-                     (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_Delete, false));
-        if (clear && g_capture < 0) {
-            keys::Bind(r.id, 0, slot);
-            Changed(false);
-        }
-        bool lit = capturing || ImGui::IsItemFocused() || ImGui::IsItemHovered();
-        ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                                                  ImGui::GetColorU32(lit ? ImGuiCol_Header : ImGuiCol_FrameBg));
-        std::string value = capturing ? "PRESS A KEY" : keys::KeyLabel(keys::Key(r.id, slot));
-        if (!capturing && slot == 0 && value.empty()) value = "UNBOUND";
-        value = Translate(value);
-        float pad = (box_w - ImGui::CalcTextSize(value.c_str()).x) * 0.5f;
-        ImGui::SetCursorPos(ImVec2(x + std::max(pad, 0.0f), row_y));
-        ImGui::AlignTextToFramePadding();
-        if (capturing) ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
-        ImGui::TextUnformatted(value.c_str());
-        if (capturing) ImGui::PopStyleColor();
-        ImGui::PopID();
-    }
-    ImGui::PopID();
-    ImGui::SetCursorPos(ImVec2(row_x, row_y));
-    ImGui::Dummy(ImVec2(row_w, row_h));
-}
-
-// label left, the row is the nav stop; Enter or a click loads the level and closes the panel, before START at the
-// title screen nothing happens
-void LevelRow(const Row& r) {
-    float row_w = ImGui::GetContentRegionAvail().x;
-    float row_h = ImGui::GetFrameHeight();
-    float row_x = ImGui::GetCursorPosX();
-    float row_y = ImGui::GetCursorPosY();
-    ImGui::PushID(r.label);
-    bool load = ImGui::Selectable("##row", false, 0, ImVec2(row_w, row_h));
-    if (ImGui::IsItemFocused()) {
-        ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                                                  ImGui::GetColorU32(ImGuiCol_Header));
-    }
-    ImGui::PopID();
-    ImGui::SetCursorPos(ImVec2(row_x + ImGui::GetStyle().ItemInnerSpacing.x, row_y));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(r.label);
-    ImGui::SetCursorPos(ImVec2(row_x, row_y));
-    ImGui::Dummy(ImVec2(row_w, row_h));
-    if (load && g_load_level(LoadableLevels()[size_t(r.id)].folder.c_str())) ToggleMenu();
-}
-
-// a key or mouse button binds, Escape cancels
+// a key or mouse button binds, Escape or leaving the page cancels
 void PollCapture() {
-    if (g_capture < 0) return;
-    int vk = keys::Captured();
+    int frame = ImGui::GetFrameCount();
+    if (g_capture < 0) {
+        bool still_held = g_capture_done == frame - 1 && ImGui::IsAnyMouseDown();
+        if (still_held) g_capture_done = frame;
+        return;
+    }
+    bool left = frame > g_binds_drawn + 1;
+    if (left) keys::EndCapture();
+    int vk = left ? -1 : keys::Captured();
     if (!vk) return;
     if (vk > 0) {
         keys::Bind(g_capture, uint8_t(vk), g_capture_slot);
         Changed(false);
     }
     g_capture = -1;
+    g_capture_done = frame;
 }
-bool g_confirm = false;  // Defaults asks first
-std::atomic<int> g_page{kSettingsPage};
-std::atomic<bool> g_page_set{true};  // the tab bar picks g_page on its next frame
 
-// on F10 the monitor, display mode and resolution wait for Apply, as Windows' display settings do; closing drops them
-bool g_display_held = false;
-app::Settings g_display;
+bool CaptureIdle() { return g_capture < 0 && ImGui::GetFrameCount() > g_capture_done + 1; }
 
-void HoldDisplay(int id, int step) {
-    const app::Settings& s = app::Get();
-    if (!g_display_held) {
-        g_display_monitor = Get().monitor;
-        g_display.display_mode = s.display_mode;
-        g_display.width = s.width;
-        g_display.height = s.height;
+// Enter or a click starts the box's capture, a right click or Delete clears it
+void KeyBox(int action, int slot, const panel::RowBox& box, float x) {
+    float w = ImGui::GetFontSize() * kKeyBoxEms;
+    uint8_t key = keys::Key(action, slot);
+    bool capturing = g_capture == action && g_capture_slot == slot;
+    std::string text = capturing ? "PRESS A KEY" : keys::KeyLabel(key);
+    if (text.empty() && slot == 0) text = "UNBOUND";
+    text = panel::Translate(text);
+    ImGui::PushID(slot);
+    ImGui::SetCursorPos(ImVec2(x, box.row_y));
+    bool picked = ImGui::InvisibleButton("##key", ImVec2(w, box.row_h));
+    bool on = panel::ItemFocused() || ImGui::IsItemHovered();
+    bool cleared = ImGui::IsItemClicked(ImGuiMouseButton_Right) || (on && ImGui::IsKeyPressed(ImGuiKey_Delete, false));
+    bool lit = capturing || on;
+    ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                              ImGui::GetColorU32(lit ? ImGuiCol_Header : ImGuiCol_FrameBg));
+    float pad = (w - ImGui::CalcTextSize(text.c_str()).x) * 0.5f;
+    ImGui::SetCursorPos(ImVec2(x + std::max(pad, 0.0f), box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::PopID();
+    g_key_boxed |= on && key;
+    if (!CaptureIdle()) return;
+    if (picked) {
+        g_capture = action;
+        g_capture_slot = slot;
+        keys::BeginCapture();
     }
-    RowText(id, step, g_display);
-    g_display_held = g_display_monitor != Get().monitor || g_display.display_mode != s.display_mode ||
-                     g_display.width != s.width || g_display.height != s.height;
+    if (cleared) {
+        keys::Bind(action, 0, slot);
+        Changed(false);
+    }
 }
 
-void Apply() {
-    app::Settings& s = app::Get();
-    Get().monitor = g_display_monitor;
-    s.display_mode = g_display.display_mode;
-    s.width = g_display.width;
-    s.height = g_display.height;
-    g_display_held = false;
-    Changed(true);
+// label left, a box per key right, ending where the other rows' values do
+void BindRow(const Row& r) {
+    float gap = ImGui::GetStyle().ItemSpacing.x;
+    float w = ImGui::GetFontSize() * kKeyBoxEms;
+    panel::RowBox box = panel::MeasureRow();
+    float end = box.row_x + box.row_w - box.row_h - gap;
+    ImGui::PushID(r.label);
+    panel::RowLabel(box, r.label);
+    KeyBox(r.id, 0, box, end - w * 2 - gap);
+    KeyBox(r.id, 1, box, end - w);
+    ImGui::PopID();
+    panel::EndRow(box);
+    g_binds_drawn = ImGui::GetFrameCount();
 }
 
-void DrawRows(int page) {
-    for (const Row& r : rows::Page(page)) {
-        if (r.kind == Kind::Heading) {
-            Section(r.label);
-            continue;
-        }
+const char* Hint() {
+    if (g_capture >= 0) return "Press a key or button, Escape cancels";
+    return g_key_boxed ? "Right click or Delete clears the key" : "";
+}
+
+template <int kPage>
+void DrawPage() {
+    g_key_boxed = false;
+    for (const Row& r : rows::Page(kPage)) {
+        if (r.kind == Kind::Heading) panel::Section(r.label);
+        if (r.kind == Kind::Value) DrawValue(r);
         if (r.kind == Kind::Bind) BindRow(r);
-        if (r.kind == Kind::Level) LevelRow(r);
-        if (r.kind == Kind::Text) JoinRow(r);
-        if (r.kind != Kind::Value) continue;
-        if (PlayerOf(r.id) >= 0) {
-            PlayerRow(r);
-            continue;
-        }
-        if (r.id == kMicrophone) {
-            MicrophoneRow(r);
-            continue;
-        }
-        bool held = g_display_held && DisplayRow(r.id);
-        int step = OptionRow(r.label, RowText(r.id, 0, held ? g_display : app::Get()).c_str());
-        if (step && DisplayRow(r.id)) HoldDisplay(r.id, step);
-        else if (step) RowText(r.id, step);
+        // before START at the title screen nothing loads
+        bool load = r.kind == Kind::Level && panel::ButtonRow(r.label);
+        if (load && g_load_level(LoadableLevels()[size_t(r.id)].folder.c_str())) panel::Toggle();
     }
+    panel::SetHint(Hint());
 }
 
-// one tab a page, as wide as they share the line; LB / RB step them as the game's menus do
-void DrawTabs() {
-    int count = PageCount();
-    int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) - ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false);
-    if (step && !g_confirm) {
-        g_page = StepIndex(g_page, step, count);
-        g_page_set = true;
-    }
-    // a page set here or from the game's menus shows from the next frame, the tab drawn this one still reads as open
-    bool set = g_page_set.exchange(false);
-    ImGui::PushStyleColor(ImGuiCol_Tab, kTab);
-    ImGui::PushStyleColor(ImGuiCol_TabHovered, kTabHovered);
-    ImGui::PushStyleColor(ImGuiCol_TabSelected, kHighlight);
-    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline, kHeading);
-    ImGui::PushStyleVar(ImGuiStyleVar_TabRounding, 0.0f);
-    if (ImGui::BeginTabBar("##pages")) {
-        float gaps = ImGui::GetStyle().ItemInnerSpacing.x * float(count - 1);
-        float w = (ImGui::GetContentRegionAvail().x - gaps) / float(count);
-        for (int i = 0; i < count; i++) {
-            ImGui::SetNextItemWidth(w);
-            std::string tab = Translate(kPages[i]) + "###" + kPages[i];
-            if (ImGui::BeginTabItem(tab.c_str(), nullptr, set && i == g_page ? ImGuiTabItemFlags_SetSelected : 0)) {
-                if (!set) g_page = i;
-                ImGui::EndTabItem();
-            }
-        }
-        ImGui::EndTabBar();
-    }
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor(4);
-}
-
-void ConfirmDefaults() {
-    if (!g_confirm) return;
-    constexpr ImGuiWindowFlags kFlags =
-        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove;
-    ImGui::OpenPopup("##defaults");
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal("##defaults", nullptr, kFlags)) return;
-    ImGui::TextUnformatted(Translate("Restore every setting on this page to its default?").c_str());
-    float bw = ImGui::GetFontSize() * 8;
-    if (ImGui::Button(Translate("Yes").c_str(), ImVec2(bw, 0))) {
-        g_display_held = false;
-        RestoreDefaults(g_page);
-        g_confirm = false;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(Translate("No").c_str(), ImVec2(bw, 0))) g_confirm = false;
-    if (!g_confirm) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
-}
-
-void DrawPanel() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    float em = ImGui::GetFontSize();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 50, em * 32), ImGuiCond_Always);
-    for (const auto& [col, color] : kPanelColors) ImGui::PushStyleColor(col, color);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.6f, em * 1.2f));
-    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
-                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
-    if (ImGui::Begin("##settings", nullptr, kFlags)) {
-        std::string title = Translate("SETTINGS");
-        float title_pad = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(title.c_str()).x) * 0.5f;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(title_pad, 0.0f));
-        ImGui::TextUnformatted(title.c_str());
-        DrawTabs();
-        float footer = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() + em;
-        ImGui::BeginChild("##rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
-        DrawRows(g_page);
-        ImGui::EndChild();
-        ImGui::Separator();
-        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        const char* hint = "Up and Down select, Left and Right change, Escape closes";
-        if (g_capture >= 0) hint = "Press a key or mouse button to bind, Escape cancels";
-        else if (g_page == kKeyboardPage) hint = "Enter or a click rebinds, right click or Delete clears the key";
-        else if (g_page == kDebugPage) hint = "Enter or a click loads the level, from the main menu or in game";
-        ImGui::TextUnformatted(Translate(hint).c_str());
-        ImGui::PopStyleColor();
-        float bw = em * 8;
-        float buttons_pad = ImGui::GetContentRegionAvail().x - bw * 3 - ImGui::GetStyle().ItemSpacing.x * 2;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(buttons_pad, 0.0f));
-        if (ImGui::Button(Translate("Back").c_str(), ImVec2(bw, 0))) ToggleMenu();
-        ImGui::SameLine();
-        if (ImGui::Button(Translate("Defaults").c_str(), ImVec2(bw, 0)) && g_capture < 0) g_confirm = true;
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!g_display_held);
-        if (ImGui::Button(Translate("Apply").c_str(), ImVec2(bw, 0))) Apply();
-        ImGui::EndDisabled();
-        ConfirmDefaults();
-    }
-    ImGui::End();
-    ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor(int(std::size(kPanelColors)));
+template <int kPage>
+void RestorePage() {
+    RestoreDefaults(kPage);
 }
 
 void ToggleTextureReplacement() {
@@ -1276,72 +1009,72 @@ bool BoundTo(int action, uint8_t key) { return key && (key == keys::Key(action, 
 
 }  // namespace
 
-bool MenuOpen() {
-    return g_open.load(std::memory_order_relaxed) || g_editor_typing.load(std::memory_order_relaxed);
-}
+bool MenuOpen() { return panel::IsOpen() || g_editor_typing.load(std::memory_order_relaxed); }
 
-uint32_t SettingsRevision() { return g_revision; }
-
-void ToggleMenu() {
-    std::lock_guard lock(app::UiLock());
-    g_open = !g_open;
-    g_display_held = false;
-    g_confirm = false;
-    g_capture = -1;
-}
-
-void OpenMenuPage(int page) {
-    std::lock_guard lock(app::UiLock());
-    g_page = std::clamp(page, 0, PageCount() - 1);
-    g_page_set = true;
-    g_display_held = false;
-    g_confirm = false;
-    g_open = true;
+void InitMenu() {
+    panel::SetColors({
+        .background = kPanelBg,
+        .border = kBorder,
+        .line = kLine,
+        .text = kText,
+        .heading = kHeading,
+        .selected = kHighlight,
+        .tab = kTab,
+        .tab_hovered = kTabHovered,
+        .button = kButton,
+        .button_hovered = kButtonHovered,
+        .selected_text = kText,
+    });
+    AddPhrases();
+    // FSR has its own range, and the game draws the counter and the achievement popup itself
+    auto resolution_and_fov = [] { DrawSettings(kRenderResolution, kViewmodelFov); };
+    panel::AddRows({"RENDER RESOLUTION", resolution_and_fov, RestoreSettings, true});
+    panel::AddRows({"FPS COUNTER", [] { DrawSettings(kFpsCounter, kFpsCounter); }, nullptr, true});
+    panel::AddRows({"RENDERER", [] { DrawSettings(kAmbientOcclusion, kAmbientOcclusion); }, nullptr});
+    panel::AddRows({"MSAA", [] { DrawSettings(kAntiAliasing, kSmaa); }, nullptr, true});
+    panel::AddRows({"ANISOTROPIC FILTERING", [] { DrawSettings(kShadowResolution, kShaderCompilation); }, nullptr});
+    panel::AddRows({"GENERAL", [] { DrawSettings(kSkipIntros, kSkipIntros); }, nullptr});
+    panel::AddRows({"ACHIEVEMENT NOTIFICATION", nullptr, nullptr, true});
+    panel::AddRows({"AUDIO OUTPUT", DrawJoinIp, nullptr});
+    // in the pages' order
+    panel::AddTab({"MOUSE AND KEYBOARD", DrawPage<kKeyboardPage>, RestorePage<kKeyboardPage>});
+    panel::AddTab({"CONTROLLER", DrawPage<kControllerPage>, RestorePage<kControllerPage>});
+    // default.xex's only
+    if (g_load_level) panel::AddTab({"DEBUG", DrawPage<kDebugPage>, RestorePage<kDebugPage>});
 }
 
 void DrawUi(double fps) {
     ImGuiIO& io = ImGui::GetIO();
-    if (MenuOpen() || g_editor_mouse) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
-    else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
-    io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
     // the key being captured must not also move the selection
     if (g_capture >= 0) io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
     else io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     g_editor_mouse = g_editor_ui && g_editor_ui(fps);
-    if (!g_open) return;
     PollCapture();
-    DrawPanel();
+    panel::Draw(fps);
+    // the panel gives the cursor back to the game when closed
+    if (g_editor_mouse) io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
 }
 
-// the settings panel key opens and closes the panel, Escape closes it; a capture takes every key
+// the panel knows only F10: the key bound to it goes there as F10, F10 bound to something else does not
+uintptr_t PanelKey(uintptr_t wp) {
+    if (keys::Capturing()) return 0;
+    if (BoundTo(keys::kSettings, keys::PositionKey(wp))) return VK_F10;
+    return wp == VK_F10 ? 0 : wp;
+}
+
 bool MenuMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
-    // onto the MONITOR setting's monitor first, the host then sizes the window on the monitor it is on
-    if (msg == WM_CREATE) {
-        UpdateSplashMonitor();
-        UpdateWindowMonitor(hwnd);
-        return false;
-    }
-    if (msg == kHostApplyDisplay) {
-        UpdateWindowMonitor(hwnd);
-        return false;
-    }
     bool key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     bool capturing = keys::Capturing();
     uint8_t key = keys::PositionKey(wp);
-    bool panel_key = BoundTo(keys::kSettings, key);
-    bool editor_turn = !capturing && !(key_down && g_open);
+    bool editor_turn = !capturing && !(key_down && panel::IsOpen());
     if (editor_turn && g_editor_message && g_editor_message(hwnd, msg, wp)) {
         *result = 0;
         return true;
     }
-    if (key_down && !capturing && (panel_key || (wp == VK_ESCAPE && g_open))) {
-        ToggleMenu();
-        *result = 0;
-        return true;
-    }
+    bool on_key = key_down || msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if (panel::Message(hwnd, msg, on_key ? PanelKey(wp) : wp, lp, result)) return true;
     bool repeat = lp & (1 << 30);  // a held key's repeat
-    if (key_down && !capturing && !g_open && !repeat && BoundTo(keys::kToggleTextures, key)) {
+    if (key_down && !capturing && !panel::IsOpen() && !repeat && BoundTo(keys::kToggleTextures, key)) {
         ToggleTextureReplacement();
         *result = 0;
         return true;
@@ -1363,11 +1096,6 @@ std::span<const Row> Page(int page) {
     if (page == kControllerPage) return kControllerRows;
     if (page == kDebugPage) return DebugRows();
     return {};
-}
-
-bool PanelOnly(const Row& row) {
-    bool voice = row.kind == Kind::Value && (row.id == kMicrophone || row.id == kPushToTalk);
-    return voice || row.kind == Kind::Text;
 }
 
 std::string Text(const Row& row, int step) {
@@ -1405,10 +1133,8 @@ std::vector<std::string> Choices(const Row& row, int* current) {
         return out;
     }
     const Settings keep = Get();
-    const std::string monitor = g_display_monitor;
     g_picks = 0;
     for (g_pick = 0; g_pick < std::max(g_picks, 1); g_pick++) {
-        g_display_monitor = Get().monitor;  // a copy of the settings reads its monitor from here
         app::Settings copy = app::Get();
         char text[64] = "";
         StepRow(row.id, 1, copy, text);
@@ -1416,7 +1142,6 @@ std::vector<std::string> Choices(const Row& row, int* current) {
         out.push_back(text);
     }
     g_pick = -1;
-    g_display_monitor = monitor;
     *current = g_picked;
     if (g_picks < 2) out.clear();
     return out;

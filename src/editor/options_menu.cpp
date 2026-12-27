@@ -1,4 +1,5 @@
 // ige.xex: the settings entries in the editor's start menu (P_StartMenu of StartMenuInterfaceHandler), under EXIT EDITOR
+#include "app/panel.h"
 #include "common/menu.h"
 #include "common/widgets.h"
 #include "kernel/kernel.h"
@@ -39,5 +40,5 @@ PPC_FUNC(sub_820C08C8) {
 PPC_FUNC(sub_820C2C88) {
     int page = PageFor(Read32(uint32_t(ctx.r[4]) + kWidgetNameCrc));
     __imp__sub_820C2C88(ctx, base);
-    if (page >= 0) OpenMenuPage(page);
+    if (page >= 0) app::panel::OpenPage(page);
 }

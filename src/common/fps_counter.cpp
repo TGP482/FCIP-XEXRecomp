@@ -7,8 +7,8 @@
 
 #include "common/fps_counter.h"
 
+#include "app/app.h"
 #include "common/aspect.h"
-#include "common/settings.h"
 #include "d3d/fsr.h"
 #include "d3d/shader_archive.h"
 #include "kernel/memory.h"
@@ -192,7 +192,7 @@ PPC_FUNC(GUEST(Overlay_Flush)) {
     uint32_t renderer = uint32_t(ctx.r[3]);
     uint32_t pass = uint32_t(ctx.r[4]);
     uint32_t engine = R32(SYM_C3DEngine_pointer);
-    bool frame = g_font && fcip::Get().fps_counter && engine && pass &&
+    bool frame = g_font && app::Get().fps_counter && engine && pass &&
                  R32(pass + kPassWidth) == R32(engine + kEngineWidth) &&
                  R32(pass + kPassHeight) == R32(engine + kEngineHeight);
     int percent = d3d::ShaderArchivePercent();
