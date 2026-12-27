@@ -575,6 +575,7 @@ bool CursorMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t
 
 }  // namespace fcip
 
+PPC_EXTERN_FUNC(GUEST_ORIG(Input_Update));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_ProcessMovements));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_SelectWeaponSlot));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_ReloadUse));
@@ -590,6 +591,12 @@ PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_ProcessView));
 PPC_EXTERN_FUNC(GUEST_ORIG(CPlayer_Destruct));
 PPC_EXTERN_FUNC(GUEST_ORIG(CScriptObjectGame_HideHud));
 PPC_EXTERN_FUNC(GUEST_ORIG(CScriptObjectGame_ShowHud));
+
+// (input), once a frame: polls the pads
+PPC_FUNC(GUEST(Input_Update)) {
+    K::NewFrame();
+    GUEST_ORIG(Input_Update)(ctx, base);
+}
 
 // (this, cmd): clamps the move vector and applies the walk key
 PPC_FUNC(GUEST(CPlayer_ProcessMovements)) {

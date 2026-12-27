@@ -224,6 +224,9 @@ Lights_Add = 0x823E9C18
 Pad_Rumble = 0x82414478
 Pad_Update = 0x82413E28
 
+# CryInput: polls every pad, then updates each, once a frame, (input)
+Input_Update = 0x82391218
+
 # CryGame: one of a player's camera shakes, once a frame, (shake, f1 frame time)
 Shake_Update = 0x8224E640
 

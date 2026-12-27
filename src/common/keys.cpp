@@ -152,11 +152,11 @@ bool g_prev[256];
 bool g_fresh[256];
 bool g_tainted[256];
 
-// pad poll thread: notches waiting to press their key, and the polls the pressed one has left
+// pad poll thread: notches waiting to press their key, and the frames the pressed one has left
 int g_notches[2];
-int g_notch_polls[2];
+int g_notch_frames[2];
 constexpr int kMaxNotches = 4;  // a fast spin stops soon after the wheel does
-constexpr int kNotchPolls = 2;  // fresh then held, so every reader sees it once
+constexpr int kNotchFrames = 2;  // fresh then held, so every reader sees it once
 
 constexpr uint64_t kPadHoldMs = 150;  // covers a key up from Steam's pad mapping landing after the pad let go
 
@@ -379,8 +379,9 @@ void NoteKbm() {
     if (!PadRecent()) g_kbm_ms = NowMs();
 }
 
-// each notch presses its wheel key for kNotchPolls polls, one after another
-void PulseWheel() {
+// each notch presses its wheel key for kNotchFrames frames, one after another. Not polls: setting the rumble polls the
+// pad too, so a notch was over before the player update looked
+void NewFrame() {
     int delta = g_wheel.exchange(0);
     int steps = delta / WHEEL_DELTA;
     // fine grained wheels add up to a notch first
@@ -389,11 +390,11 @@ void PulseWheel() {
     queued = std::min(queued + std::abs(steps), kMaxNotches);
     for (int d = 0; d < 2; d++) {
         uint8_t vk = d ? kWheelDown : kWheelUp;
-        if (g_notch_polls[d] > 0) {
-            if (--g_notch_polls[d] == 0) g_down[vk] = false;
+        if (g_notch_frames[d] > 0) {
+            if (--g_notch_frames[d] == 0) g_down[vk] = false;
         } else if (g_notches[d] > 0 && !g_prev[vk]) {
             g_notches[d]--;
-            g_notch_polls[d] = kNotchPolls;
+            g_notch_frames[d] = kNotchFrames;
             g_down[vk] = true;
         }
     }
@@ -401,7 +402,6 @@ void PulseWheel() {
 
 // edges are judged against the pad: a key that goes down while it is in use is its echo
 void TrackKeys(bool pad_moved, bool menu_open) {
-    PulseWheel();
     uint64_t now = NowMs();
     if (pad_moved) g_pad_ms = now;
     bool pad_recent = PadRecent();

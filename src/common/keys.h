@@ -61,7 +61,9 @@ bool KbmActive();
 bool PadActive();
 void NoteKbm();
 
-// once per pad poll on port 0: tracks the keys against the pad
+// once a frame, before the game polls its pads: the wheel's notches
+void NewFrame();
+// once per pad poll on port 0, several a frame: tracks the keys against the pad
 void TrackKeys(bool pad_moved, bool menu_open);
 // raw mouse motion since the last call
 void TakeMouse(double& dx, double& dy);
