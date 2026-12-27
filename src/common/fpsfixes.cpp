@@ -11,6 +11,7 @@
 
 #include "common/fpsfixes.h"
 #include "common/input.h"
+#include "d3d/first_view.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
@@ -507,6 +508,7 @@ void LoadingFadeStep(PPCContext& ctx, uint8_t*) {
     double whole = std::floor(step);
     carry = step - whole;
     ctx.r[31] = uint64_t(int64_t(before - int32_t(whole)));
+    d3d::FirstViewFade();
 }
 
 // Flickering lights

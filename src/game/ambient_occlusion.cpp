@@ -28,6 +28,7 @@
 #include "common/render_pass.h"
 #include "common/settings.h"
 #include "d3d/occlusion.h"
+#include "game/lit_objects.h"
 #include "game/motion_vectors.h"
 #include "game/ocean_reflection.h"
 #include "game/scene.h"
@@ -591,6 +592,7 @@ PPC_FUNC(GUEST(Scene_Push)) {
 
 // the list drawn in key order, r3 the constant block; occlusion goes in at the end when nothing past the world came
 PPC_FUNC(GUEST(Scene_Draw)) {
+    fcip::UpdateDraws(ctx, base);
     fcip::MotionSceneDraw(uint32_t(ctx.r[3]));
     fcip::OceanSceneDraw();
     if (Enabled()) {

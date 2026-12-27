@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "d3d/first_view.h"
 #include "d3d/fsr.h"
 #include "d3d/motion.h"
 #include "d3d/occlusion.h"
@@ -584,6 +585,10 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     }
     r.clear_z = c.z;
     r.clear_stencil = c.stencil;
+    if (FirstViewHeld(r.dst_base)) {
+        if (r.clear) Backend()->Clear(s, r.clear, r.clear_color, r.clear_z, r.clear_stencil, &r.rect);
+        return;
+    }
     gpu::NoteResolve(r.dst_base);
     Backend()->Resolve(s, r);
 }
@@ -645,6 +650,13 @@ void MarkScene(uint32_t dev, uint32_t flag, const gpu::OcclusionArgs& a) {
 }
 
 }  // namespace
+
+Built BoundBuilt(uint32_t dev, bool soon) {
+    std::lock_guard lock(g_lock);
+    const ShaderEntry* vs = FindShader(R32(dev + kDevVertexShader));
+    const ShaderEntry* ps = FindShader(R32(dev + kDevPixelShader));
+    return vs ? PairBuilt(vs->shader->hash, ps ? ps->shader->hash : 0, soon) : Built::Unknown;
+}
 
 void Occlusion(uint32_t dev, const gpu::OcclusionArgs& a) { MarkScene(dev, gpu::kClearOcclusion, a); }
 
@@ -1028,6 +1040,7 @@ HLE_FUNC(D3DDevice_Swap) {
             uint32_t front[6];
             for (uint32_t i = 0; i < 6; i++) front[i] = R32(a[1] + XDK_Texture_FetchConstant + i * 4);
             front[1] = mem::PhysicalFromVirtual(front[1] & 0xFFFFF000) | (front[1] & 0xFFF);
+            FirstViewSwap(front);
             Backend()->Present(front);
         }
     }

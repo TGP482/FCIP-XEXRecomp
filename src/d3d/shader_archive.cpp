@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "app/app.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
 #include "core/log.h"
@@ -47,20 +49,43 @@ struct ArchiveShader {
 // the archive, read once at boot
 std::vector<ArchiveShader> g_shaders;
 std::unordered_map<uint64_t, size_t> g_by_hash;
+size_t g_used = 0;  // the first ones, which the recorded pipelines draw with
 size_t g_listed = 0;
 
-// one compile of the archive with a renderer's compiler: the variants the settings draw with first and the recorded
-// pipelines, which a boot's loading screens wait for; then, where the renderer draws motion vectors, the motion vector
-// variants the settings leave out, so turning FSR or TAA on later finds them built
+// the settings that pick which variants and pipelines draws take
+struct Look {
+    uint32_t msaa = 0;
+    uint32_t shadow_filter = 0;
+    uint32_t ocean = 0;
+    bool cascades = false;
+    bool motion = false;
+    bool illumination = false;
+    bool fog = false;
+    bool caustics = false;
+    bool rtao = false;
+    bool operator==(const Look&) const = default;
+};
+
+Look CurrentLook() {
+    const fcip::Settings& s = fcip::Get();
+    return {app::Get().msaa, s.shadow_filter, s.ocean_reflection, s.draw_distance > 1, fcip::Motion(),
+            s.global_illumination, s.volumetric_fog, s.caustics, s.ambient_occlusion == gpu::kAoRtao};
+}
+
+// one compile of the archive with a renderer's compiler: the variants and recorded pipelines the settings draw with,
+// which loading screens wait for
 struct Pass {
     gpu::ShaderTarget target = gpu::ShaderTarget::Dxil;
-    bool hold = false;  // the boot's: loading screens wait for its first part
-    bool motion_first = false;
+    Look look;
+    bool motion = false;
     uint32_t generation = 0;
-    size_t jobs = 0;
     std::atomic<size_t> next{0};
-    std::atomic<size_t> done{0};  // of the first part
-    std::atomic<size_t> motion_done{0};
+    std::atomic<size_t> done{0};
+    std::vector<std::atomic<bool>> taken;  // recorded pipelines a thread has
+    std::vector<std::atomic<bool>> built;  // and those it is done with
+    std::mutex asked_lock;
+    std::deque<size_t> asked;  // recorded pipelines draws are about to use, the first built next
+    std::vector<bool> was_asked;
     std::atomic<uint32_t> listed[4] = {};  // by gpu::Listed
     std::atomic<size_t> listed_done{0};
     std::chrono::steady_clock::time_point start;
@@ -70,7 +95,9 @@ std::shared_ptr<Pass> g_pass;  // the newest
 std::atomic<uint32_t> g_generation{0};  // a pass's threads leave at their next job once a newer one starts
 gpu::ShaderTarget g_target = gpu::ShaderTarget::Dxil;  // the live renderer's compiler
 bool g_read = false;
-std::atomic<bool> g_loading{false};
+std::atomic<bool> g_loading{false};  // a loading screen holds for the newest pass
+constexpr size_t kNowhere = SIZE_MAX;
+std::atomic<size_t> g_missed{kNowhere};  // the recorded pipeline a draw missed last
 
 const char* TargetName(gpu::ShaderTarget t) {
     switch (t) {
@@ -80,19 +107,17 @@ const char* TargetName(gpu::ShaderTarget t) {
     }
 }
 
-size_t FirstPartJobs() { return g_shaders.size() + g_listed; }
-
-bool FirstPartDone(const Pass& p) { return p.done >= FirstPartJobs(); }
+size_t Jobs() { return g_shaders.size() + g_listed; }
 
 std::shared_ptr<Pass> Newest() {
     std::lock_guard lock(g_lock);
     return g_pass;
 }
 
-void LogReady(const Pass& p, const char* what) {
+void LogReady(const Pass& p) {
     float seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - p.start).count();
-    LOGR("d3d: %zu archive shaders and %zu recorded pipelines ready for %s%s in %.1f s", g_shaders.size(), g_listed,
-         TargetName(p.target), what, seconds);
+    LOGR("d3d: %zu archive shaders and %zu recorded pipelines ready for %s in %.1f s", g_shaders.size(), g_listed,
+         TargetName(p.target), seconds);
 }
 
 uint32_t Be32(const std::vector<uint8_t>& b, size_t at) {
@@ -133,6 +158,20 @@ std::vector<ArchiveShader> ReadArchive(const std::vector<uint8_t>& file) {
         shaders.push_back(std::move(a));
     }
     return shaders;
+}
+
+// the shaders the campaigns draw with come first, in the order they need them; returns how many
+size_t SortByUse(std::vector<ArchiveShader>& shaders) {
+    std::unordered_map<uint64_t, size_t> order;
+    for (uint64_t hash : gpu::ListedShaders()) order.try_emplace(hash, order.size());
+    auto place = [&](const ArchiveShader& a) {
+        auto it = order.find(a.hash);
+        return it == order.end() ? order.size() : it->second;
+    };
+    std::stable_sort(shaders.begin(), shaders.end(),
+                     [&](const ArchiveShader& a, const ArchiveShader& b) { return place(a) < place(b); });
+    auto used = [&](const ArchiveShader& a) { return order.contains(a.hash); };
+    return size_t(std::count_if(shaders.begin(), shaders.end(), used));
 }
 
 // a variant as the renderer's draws compile it, so its code is in their cache
@@ -198,56 +237,98 @@ void CompileArchiveShader(const ArchiveShader& a, bool motion, gpu::ShaderTarget
     }
 }
 
+void Finish(Pass& p) {
+    if (++p.done == Jobs()) LogReady(p);
+}
+
 void BuildListed(Pass& p, size_t i) {
     p.listed[size_t(gpu::BuildListedPipeline(i, p.target))]++;
+    p.built[i] = true;
+    Finish(p);
     if (++p.listed_done < g_listed) return;
     LOGR("pipeline list for %s: %u made, %u already cached, %u with shaders not in shaders.dat, %u left out",
          TargetName(p.target), p.listed[0].load(), p.listed[1].load(), p.listed[2].load(), p.listed[3].load());
 }
 
-// the game's threads come first, except on a loading screen holding for the boot's first part, where it only draws
-// the screen
-void CompileArchive(std::shared_ptr<Pass> p) {
+// the recorded pipeline asked for next that no thread has, g_listed for none
+size_t TakeAsked(Pass& p) {
+    std::lock_guard lock(p.asked_lock);
+    while (!p.asked.empty()) {
+        size_t i = p.asked.front();
+        p.asked.pop_front();
+        if (!p.taken[i].exchange(true)) return i;
+    }
+    return g_listed;
+}
+
+// a recorded pipeline for slot i, each handed out once, g_listed when draws took the rest: the list is in the order the
+// levels were played, so those around the one a draw missed last are the ones the player is about to see
+size_t TakeListed(Pass& p, size_t i) {
+    constexpr size_t kBefore = 64;
+    constexpr size_t kAround = 384;
+    size_t missed = g_missed;
+    if (missed != kNowhere) {
+        size_t from = missed - std::min(missed, kBefore);
+        for (size_t at = from; at < std::min(from + kAround, g_listed); at++) {
+            if (!p.taken[at].exchange(true)) return at;
+        }
+    }
+    for (size_t n = 0; n < g_listed; n++, i = (i + 1) % g_listed) {
+        if (!p.taken[i].exchange(true)) return i;
+    }
+    return g_listed;
+}
+
+// the game's threads come first, except on a loading screen holding for the pass, where it only draws the screen;
+// during play half the threads rest
+void CompileArchive(std::shared_ptr<Pass> p, bool rests) {
     SetThreadDescription(GetCurrentThread(), L"shader archive");
     bool hold = false;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    size_t count = g_shaders.size();
-    size_t first = FirstPartJobs();
-    for (size_t j = p->next++; j < p->jobs && p->generation == g_generation; j = p->next++) {
-        if (hold != (p->hold && g_loading && !FirstPartDone(*p))) {
+    while (p->next < Jobs() && p->generation == g_generation) {
+        constexpr DWORD kRestMs = 50;
+        if (size_t i = TakeAsked(*p); i < g_listed) {
+            BuildListed(*p, i);
+            continue;
+        }
+        if (rests && !g_loading && fcip::g_draws != fcip::Draws::Menus) {
+            Sleep(kRestMs);
+            continue;
+        }
+        size_t j = p->next++;
+        if (j >= Jobs()) return;
+        if (hold != g_loading) {
             hold = !hold;
             SetThreadPriority(GetCurrentThread(), hold ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_LOWEST);
         }
-        if (j >= first) {
-            CompileArchiveShader(g_shaders[j - first], !p->motion_first, p->target);
-            if (++p->motion_done == count) LogReady(*p, " with motion vectors");
-            continue;
+        // the campaigns' shaders, then their pipelines, then the rest
+        if (j >= g_used && j < g_used + g_listed) {
+            size_t i = TakeListed(*p, j - g_used);
+            if (i < g_listed) BuildListed(*p, i);
+        } else {
+            const ArchiveShader& shader = g_shaders[j < g_used ? j : j - g_listed];
+            CompileArchiveShader(shader, false, p->target);
+            if (p->motion) CompileArchiveShader(shader, true, p->target);
+            Finish(*p);
         }
-        if (j >= count) {
-            BuildListed(*p, j - count);
-            if (++p->done == first) LogReady(*p, "");
-            continue;
-        }
-        CompileArchiveShader(g_shaders[j], false, p->target);
-        if (p->motion_first) CompileArchiveShader(g_shaders[j], true, p->target);
-        if (++p->done == first) LogReady(*p, "");
     }
 }
 
 // a pass for target on every core, under g_lock
-void StartPass(gpu::ShaderTarget target, bool hold) {
+void StartPass(gpu::ShaderTarget target) {
     auto p = std::make_shared<Pass>();
     p->target = target;
-    p->hold = hold;
+    p->look = CurrentLook();
     // motion vectors as Draw adds them: the settings take them and the renderer draws them
-    bool motion = fsr::Upscaling() || gpu::DrawsMotion();
-    p->motion_first = fcip::Motion() && motion;
-    p->jobs = FirstPartJobs() + (motion && !p->motion_first ? g_shaders.size() : 0);
+    p->motion = fcip::Motion() && (fsr::Upscaling() || gpu::DrawsMotion());
+    p->taken = std::vector<std::atomic<bool>>(g_listed);
+    p->built = std::vector<std::atomic<bool>>(g_listed);
+    p->was_asked.resize(g_listed);
     p->start = std::chrono::steady_clock::now();
     p->generation = ++g_generation;
     g_pass = p;
     uint32_t threads = std::max(1u, std::thread::hardware_concurrency());
-    for (uint32_t t = 0; t < threads; t++) std::thread(CompileArchive, p).detach();
+    for (uint32_t t = 0; t < threads; t++) std::thread(CompileArchive, p, t > threads / 2).detach();
 }
 
 }  // namespace
@@ -257,30 +338,74 @@ void PrecompileShaderArchive() {
     if (!kernel::ReadGameFile(kShaderArchive, file)) return;
     std::lock_guard lock(g_lock);
     g_shaders = ReadArchive(file);
+    g_used = SortByUse(g_shaders);
     for (size_t i = 0; i < g_shaders.size(); i++) g_by_hash.emplace(g_shaders[i].hash, i);
     g_listed = gpu::ListedPipelineCount();
     g_read = true;
-    StartPass(g_target, true);
+    StartPass(g_target);
 }
 
 void ShaderArchiveFor(gpu::ShaderTarget target) {
+    constexpr uint32_t kSwitchBoostMs = 5000;  // the view is black until its shaders are built
     std::lock_guard lock(g_lock);
     g_target = target;
     // the boot's pass starts once the archive is read
     if (!g_read || (g_pass && g_pass->target == target)) return;
-    StartPass(target, false);
+    StartPass(target);
+    gpu::BoostBuilds(kSwitchBoostMs);
+    // waiting for every shader on screen, one after the other, would freeze the game
+    if (fcip::g_draws == fcip::Draws::Whole) fcip::g_draws = fcip::Draws::Async;
+}
+
+bool FollowSettings(bool now) {
+    constexpr uint32_t kStillPasses = 8;  // past the frames queued, so the renderer has the new settings too
+    static Look seen;
+    static uint32_t still = 0;
+    Look look = CurrentLook();
+    still = look == seen ? still + 1 : 0;
+    seen = look;
+    std::lock_guard lock(g_lock);
+    if (g_pass && !(g_pass->look == look) && (now || still >= kStillPasses)) StartPass(g_target);
+    return !g_pass || g_pass->look == look;
+}
+
+int ShaderArchiveDone() {
+    std::shared_ptr<Pass> p = Newest();
+    return p ? int(p->done * 100 / Jobs()) : 100;
+}
+
+uint32_t ShaderArchivePass() { return g_generation; }
+
+Built PairBuilt(uint64_t vs_shader, uint64_t ps_shader, bool soon) {
+    std::shared_ptr<Pass> p = Newest();
+    const std::vector<size_t>& entries = gpu::ListedWith(vs_shader, ps_shader);
+    if (!p || entries.empty()) return Built::Unknown;
+    bool built = true;
+    for (size_t i : entries) {
+        if (p->built[i] || !gpu::ListedDrawn(i)) continue;
+        built = false;
+        if (p->taken[i]) continue;
+        std::lock_guard lock(p->asked_lock);
+        if (p->was_asked[i]) continue;
+        p->was_asked[i] = true;
+        if (soon) p->asked.push_front(i);
+        else p->asked.push_back(i);
+    }
+    return built ? Built::Yes : Built::No;
+}
+
+void BuildNear(uint64_t vs_shader, uint64_t ps_shader) {
+    const std::vector<size_t>& entries = gpu::ListedWith(vs_shader, ps_shader);
+    if (!entries.empty()) g_missed = entries[0];
 }
 
 bool ShaderArchiveBusy() {
-    g_loading = true;
-    std::shared_ptr<Pass> p = Newest();
-    return p && p->hold && !FirstPartDone(*p);
+    g_loading = fcip::Get().loading_shaders && ShaderArchiveDone() < 100;
+    return g_loading;
 }
 
 int ShaderArchivePercent() {
-    std::shared_ptr<Pass> p = Newest();
-    if (!g_loading || !p || !p->hold || FirstPartDone(*p)) return -1;
-    return int(p->done * 100 / FirstPartJobs());
+    return g_loading ? ShaderArchiveDone() : -1;
 }
 
 const std::vector<uint32_t>* ArchiveCode(uint64_t hash) {

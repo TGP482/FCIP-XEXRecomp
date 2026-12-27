@@ -198,6 +198,13 @@ UIWidget_Draw = 0x82479130
 UI_DrawQuad = 0x823809D8
 VisArea_Find = 0x825FC6D8
 
+# lit objects' shader versions (lit_objects.cpp): a lit pipeline's light setup, a technique's version bound, and the
+# game's own compile of one shaders.dat lacks
+Phong_SetLights = 0x8250DDE8
+Shader_CompilePixel = 0x82502540
+Shader_CompileVertex = 0x82502358
+Technique_Bind = 0x82501338
+
 # CryGame, the debug page: the game's update, command queue, story start, loading screen minimum, the player
 # script's property writes and an entity's EnablePhysics
 Entity_EnablePhysics = 0x820B7E90

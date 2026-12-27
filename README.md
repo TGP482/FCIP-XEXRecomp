@@ -45,6 +45,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 - **Caustics** - Adds the rippling sunlight the water casts on everything under the ocean and rivers.
 - **Ocean Reflection** - Choose between Xbox 360 and Original Xbox.
 - **Frame Generation** - Generates one, two or three frames between each two rendered ones (2X, 3X or 4X) with AMD FSR Frame Generation.
+- **Shader Compilation** - Compiles the shaders and pipelines on the loading screens so gameplay never stutters, or asynchronously in the background.
 
 ### General
 - **Skip Intros** - Skips the Ubisoft logo, the branding plate and the intro movie.

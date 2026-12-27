@@ -568,6 +568,7 @@ struct Variant {
     ShaderInfo info;
     std::vector<uint8_t> spirv;
     std::atomic<bool> building{false};  // compiling on a build thread; spirv is read once it is done
+    Wanted wanted{0};
     VkShaderModule module = VK_NULL_HANDLE;  // made on the render thread
 };
 
@@ -582,6 +583,7 @@ SpirvShader& Host(const Shader* s) { return static_cast<SpirvShader&>(*s->host[s
 void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
     if (!CompileHlsl(hlsl, profile, v.spirv, ShaderTarget::Spirv)) v.spirv.clear();
     v.building.store(false, std::memory_order_release);
+    v.building.notify_all();
 }
 
 // the fixed function state a draw takes beyond its shaders
@@ -968,13 +970,21 @@ private:
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
 
     // shaders and pipelines
-    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
-    Variant* FindVariant(Shader* s, const ShaderOptions& opt);
+    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, bool wait);
+    Variant* FindVariant(Shader* s, const ShaderOptions& opt, bool wait);
     VkShaderModule Module(Variant& v);
     VkShaderModule Module(const std::vector<uint8_t>& spirv);
     bool Async() const { return app::Get().async_shaders && !cap_; }
-    VkPipeline EnsurePipeline(const PipelineKey& k);
-    VkPipeline MakePipeline(const PipelineKey& k);
+    // a draw may be left out while its shaders build
+    bool Skips() const { return Async() && fcip::g_draws != fcip::Draws::Whole; }
+    void LeftOut();
+    // a draw may also be left out while its pipeline builds
+    bool PipelinesLater() const { return Skips() && fcip::g_draws == fcip::Draws::Async; }
+    VkPipeline EnsurePipeline(const PipelineKey& k, bool later);
+    VkPipeline MakePipeline(const PipelineKey& k, uint64_t key, bool later);
+    VkPipeline CreatePipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule ps,
+                              VkPipelineCreateFlags flags = 0);
+    void TakeBuilt();
     VkPipeline EnsurePass(Pass p, VkFormat format, uint32_t samples = 1);
 
     // textures
@@ -1292,6 +1302,12 @@ private:
     bool blur_ = false;  // between kClearBlur and kClearBlurEnd
     fcip::OceanLook ocean_;  // the original Xbox ocean's look while it flags a draw
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
+    // async: pipelines on the build threads and those they made
+    std::unordered_set<uint64_t> building_;
+    std::vector<std::pair<uint64_t, VkPipeline>> built_;
+    std::mutex built_lock_;
+    std::atomic<bool> built_ready_{false};
+    bool cache_control_ = false;  // a pipeline can be asked of the driver's cache alone
     std::vector<Variant*> moduled_;  // variants holding this device's modules
     uint64_t pipelines_made_ = 0;
     uint64_t pipelines_saved_ = 0;  // pipelines_made_ at the last cache write
@@ -1306,6 +1322,7 @@ private:
     uint32_t query_next_ = 0;
     struct TitleQuery {
         bool open = false;
+        bool missed = false;  // a draw it counts was left out
         std::vector<uint32_t> draws;
         uint64_t value = 0;  // the submit the last draw went in
     };
@@ -1390,7 +1407,15 @@ private:
 };
 
 // another renderer may take the window next: the GPU finishes, the swap chain and the surface go
+// the renderer the build threads make pipelines with, held shared while one does
+std::shared_mutex g_vulkan_lock;
+VulkanBackend* g_vulkan = nullptr;
+
 VulkanBackend::~VulkanBackend() {
+    {
+        std::unique_lock lock(g_vulkan_lock);
+        if (g_vulkan == this) g_vulkan = nullptr;
+    }
     SetDrawsMotion(false);
     DropReadBacks();
     if (device_ && device_ready_) {
@@ -1440,6 +1465,7 @@ VulkanBackend::~VulkanBackend() {
             vkDestroyShaderModule(device_, v->module, nullptr);
             v->module = VK_NULL_HANDLE;
         }
+        TakeBuilt();
         for (auto& [key, p] : pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [key, p] : pass_pipelines_) vkDestroyPipeline(device_, p, nullptr);
         for (auto& [key, m] : pass_modules_) vkDestroyShaderModule(device_, m, nullptr);
@@ -1485,6 +1511,10 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     // anti latency rides on frame generation, which this renderer lacks
     latency::Enable(false);
     SetDrawsMotion(true);
+    {
+        std::unique_lock lock(g_vulkan_lock);
+        g_vulkan = this;
+    }
     d3d::ShaderArchiveFor(ShaderTarget::Spirv);
     LOGR("Vulkan: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
@@ -1562,8 +1592,9 @@ bool VulkanBackend::CreateDevice() {
     bool has_border = HasExtension(ext, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
-    VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    if (has_border) has12.pNext = &border;
+    VkPhysicalDeviceVulkan13Features has13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    if (has_border) has13.pNext = &border;
+    VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &has13};
     VkPhysicalDeviceFeatures2 has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has12};
     vkGetPhysicalDeviceFeatures2(physical_, &has);
     custom_border_ = has_border && border.customBorderColors && border.customBorderColorWithoutFormat;
@@ -1572,6 +1603,7 @@ bool VulkanBackend::CreateDevice() {
     precise_ = has.features.occlusionQueryPrecise;
     robust_ = has.features.robustBufferAccess;
     mirror_once_ = has12.samplerMirrorClampToEdge;
+    cache_control_ = has13.pipelineCreationCacheControl;
 
     std::vector<const char*> names = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
     if (custom_border_) names.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -1581,6 +1613,7 @@ bool VulkanBackend::CreateDevice() {
     want_border.customBorderColors = want_border.customBorderColorWithoutFormat = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = f13.synchronization2 = VK_TRUE;
+    f13.pipelineCreationCacheControl = cache_control_;
     if (custom_border_) f13.pNext = &want_border;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     f12.timelineSemaphore = VK_TRUE;
@@ -2599,18 +2632,24 @@ void VulkanBackend::Adopt(Shader& s, const std::string&) {
     if (!host) host = std::make_unique<SpirvShader>();
 }
 
-Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
+// null when it failed to compile, or while it builds unless wait is set
+Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt, bool wait) {
     LastVariant& last = last_variants_[s->stage == ShaderStage::Vertex ? 0 : 1];
     if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0) {
-        last.variant = FindVariant(s, opt);
+        last.variant = FindVariant(s, opt, wait);
         last.shader = s;
         last.opt = opt;
     }
-    if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
+    if (last.variant->building.load(std::memory_order_acquire)) {
+        Want(last.variant->wanted);
+        if (!wait) return nullptr;
+        WaitDiag diag;  // diag
+        WaitBuilt(last.variant->building);
+    }
     return last.variant->spirv.empty() ? nullptr : last.variant;
 }
 
-Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt) {
+Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt, bool wait) {
     uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
     auto& v = Host(s).variants[key];
     if (v) return v.get();
@@ -2620,11 +2659,14 @@ Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt) {
                                    ShaderTarget::Spirv);
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->spirv, ShaderTarget::Spirv)) return v.get();
-    if (Async()) {
-        v->building = true;
-        Post([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
-    } else {
+    if (wait) {
+        WaitDiag diag;  // diag
         BuildVariant(*v, hlsl, profile);
+    } else {
+        v->building = true;
+        Want(v->wanted);
+        auto build = [variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); };
+        PostShader(std::move(build), v->wanted, opt.motion);
     }
     return v.get();
 }
@@ -2646,12 +2688,17 @@ VkShaderModule VulkanBackend::Module(Variant& v) {
     return v.module;
 }
 
-// a draw's pipeline, made once; null when the driver refuses it
-VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k) {
+// a draw's pipeline, made once; null when the driver refuses it, or with later while a build thread makes it
+VkPipeline VulkanBackend::EnsurePipeline(const PipelineKey& k, bool later) {
     if (last_pipeline_ && std::memcmp(&last_key_, &k, sizeof(k)) == 0) return last_pipeline_;
+    TakeBuilt();
     uint64_t key = Hash64(&k, sizeof(k));
-    auto [it, added] = pipelines_.try_emplace(key, VK_NULL_HANDLE);
-    if (added) it->second = MakePipeline(k);
+    auto it = pipelines_.find(key);
+    if (it == pipelines_.end()) {
+        VkPipeline made = MakePipeline(k, key, later);
+        if (!made && later) return VK_NULL_HANDLE;
+        it = pipelines_.emplace(key, made).first;
+    }
     last_key_ = k;
     last_pipeline_ = it->second;
     return it->second;
@@ -2670,17 +2717,60 @@ constexpr VkDynamicState kDrawDynamic[] = {
     VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
 };
 
-VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
+VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k, uint64_t key, bool later) {
+    if (later && building_.contains(key)) return VK_NULL_HANDLE;
+    VkShaderModule vs = Module(*const_cast<Variant*>(k.vs));
+    VkShaderModule ps = k.ps ? Module(*const_cast<Variant*>(k.ps)) : VK_NULL_HANDLE;
+    if (!vs || (k.ps && !ps)) return VK_NULL_HANDLE;
+    if (!later) {
+        WaitDiag diag{true};  // diag
+        g_perf.pipelines++;
+        pipelines_made_++;
+        return CreatePipeline(k, vs, ps);
+    }
+    // one the driver's cache holds costs nothing
+    if (cache_control_) {
+        VkPipeline cached = CreatePipeline(k, vs, ps, VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+        if (cached) return cached;
+    }
+    building_.insert(key);
+    Post([this, k, vs, ps, key] {
+        // a renderer switched away from is gone
+        std::shared_lock live(g_vulkan_lock);
+        if (g_vulkan != this) return;
+        VkPipeline made = CreatePipeline(k, vs, ps);
+        std::lock_guard lock(built_lock_);
+        built_.emplace_back(key, made);
+        built_ready_.store(true, std::memory_order_release);
+    }, true);
+    return VK_NULL_HANDLE;
+}
+
+// what the build threads made, kept on the render thread
+void VulkanBackend::TakeBuilt() {
+    if (!built_ready_.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(built_lock_);
+    built_ready_ = false;
+    for (auto [key, made] : built_) {
+        building_.erase(key);
+        // a draw that could not wait made its own
+        if (!pipelines_.try_emplace(key, made).second) vkDestroyPipeline(device_, made, nullptr);
+        g_perf.pipelines++;
+        pipelines_made_++;
+    }
+    built_.clear();
+}
+
+// any thread: k's state over the modules, ps null for none
+VkPipeline VulkanBackend::CreatePipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule ps,
+                                         VkPipelineCreateFlags flags) {
     VkPipelineShaderStageCreateInfo stages[2] = {};
     uint32_t n = 0;
     auto stage = [&](VkShaderStageFlagBits bit, VkShaderModule m) {
         stages[n++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, bit, m, "main"};
     };
-    stage(VK_SHADER_STAGE_VERTEX_BIT, Module(*const_cast<Variant*>(k.vs)));
-    if (k.ps) stage(VK_SHADER_STAGE_FRAGMENT_BIT, Module(*const_cast<Variant*>(k.ps)));
-    for (uint32_t i = 0; i < n; i++) {
-        if (!stages[i].module) return VK_NULL_HANDLE;
-    }
+    stage(VK_SHADER_STAGE_VERTEX_BIT, vs);
+    if (ps) stage(VK_SHADER_STAGE_FRAGMENT_BIT, ps);
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = VkPrimitiveTopology(k.topology);
@@ -2755,14 +2845,14 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k) {
     gi.pColorBlendState = &cb;
     gi.pDynamicState = &dy;
     gi.layout = draw_layout_;
+    gi.flags = flags;
     VkPipeline out = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(device_, cache_, 1, &gi, nullptr, &out) != VK_SUCCESS) {
+    VkResult result = vkCreateGraphicsPipelines(device_, cache_, 1, &gi, nullptr, &out);
+    if (result == VK_SUCCESS) return out;
+    if (result != VK_PIPELINE_COMPILE_REQUIRED) {
         LOGE("Vulkan: pipeline %016llx failed", static_cast<unsigned long long>(Hash64(&k, sizeof(k))));
-        out = VK_NULL_HANDLE;
     }
-    g_perf.pipelines++;
-    pipelines_made_++;
-    return out;
+    return VK_NULL_HANDLE;
 }
 
 // kPassHlsl's vertex shader and the pass's pixel shader into format, made once; null when they can't be
@@ -3662,9 +3752,11 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     caustics_view_ = s.ps && CausticsFlags(s, s.ps->info, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
-    Variant* vs = EnsureVariant(s.vs, vs_opt);
+    bool wait = !Skips();
+    Variant* vs = EnsureVariant(s.vs, vs_opt, wait);
     // no pixel shader: a depth only draw
-    Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
+    Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt, wait) : nullptr;
+    if (!vs || (s.ps && !ps)) LeftOut();
     if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
@@ -3695,13 +3787,32 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         ps_set = BindTextures(s, ps_info, ShaderStage::Pixel, kPsTextures);
         BindTargets(s, ps_info, bound, motion);
     }
+    FillKeyStates(s, k);
+    if (!bound.ds) k.depth_control = 0;
+    auto pipeline_key = [&](const Variant* v, const Variant* p) {
+        PipelineKey pk;
+        pk.vs = v;
+        pk.ps = p;
+        std::copy(std::begin(k.blend), std::end(k.blend), pk.blend);
+        pk.color_mask = k.color_mask;
+        pk.alpha_to_coverage = Bits(k.color_control, 4, 1);
+        std::copy(std::begin(bound.colors), std::end(bound.colors), pk.colors);
+        pk.depth = bound.ds ? kDepthFormat : VK_FORMAT_UNDEFINED;
+        pk.samples = bound.samples;
+        pk.topology = uint32_t(TopologyClass(topo));
+        pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
+        return pk;
+    };
+    bool later = PipelinesLater();
     // the motion draw's variants, else the console's draw without its motion
     if (bound.motion) {
         vs_opt.motion = true;
         ps_opt.motion = true;
-        Variant* mvs = EnsureVariant(s.vs, vs_opt);
-        Variant* mps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-        if (mvs && (!s.ps || mps)) {
+        Variant* mvs = EnsureVariant(s.vs, vs_opt, !Async());
+        Variant* mps = s.ps ? EnsureVariant(s.ps, ps_opt, !Async()) : nullptr;
+        bool made = mvs && (!s.ps || mps);
+        if (made && later) made = EnsurePipeline(pipeline_key(mvs, mps), true) != VK_NULL_HANDLE;
+        if (made) {
             vs = mvs;
             ps = mps;
         } else {
@@ -3710,8 +3821,6 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
             if (!BindTargets(s, ps_info, bound, false)) return;
         }
     }
-    FillKeyStates(s, k);
-    if (!bound.ds) k.depth_control = 0;
     DrawConstants c{};
     TitleDrawConstants(s, bound.w, bound.h, bound.scale, c);
     if (Bits(k.su_mode, 11, 2)) c.ndc_offset[2] += s.RegF(kPaSuPolyOffsetFrontScale + 1);
@@ -3726,19 +3835,12 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
     VkDescriptorSet draw_set = DrawSet();
     if (!draw_set) return;
 
-    PipelineKey pk;
-    pk.vs = vs;
-    pk.ps = ps;
-    std::copy(std::begin(k.blend), std::end(k.blend), pk.blend);
-    pk.color_mask = k.color_mask;
-    pk.alpha_to_coverage = Bits(k.color_control, 4, 1);
-    std::copy(std::begin(bound.colors), std::end(bound.colors), pk.colors);
-    pk.depth = bound.ds ? kDepthFormat : VK_FORMAT_UNDEFINED;
-    pk.samples = bound.samples;
-    pk.topology = uint32_t(TopologyClass(topo));
-    pk.wireframe = wireframe_ && Bits(k.su_mode, 3, 2) && Bits(k.su_mode, 5, 3) == 1;
-    VkPipeline pipeline = EnsurePipeline(pk);
-    if (!pipeline) return;
+    PipelineKey pk = pipeline_key(vs, ps);
+    VkPipeline pipeline = EnsurePipeline(pk, later);
+    if (!pipeline) {
+        LeftOut();
+        return;
+    }
     g_perf.draws++;
 
     VkCommandBuffer cmd = Cmd();
@@ -4869,7 +4971,7 @@ bool VulkanBackend::CausticsFlags(const State& s, const ShaderInfo& info, Shader
 Variant* VulkanBackend::CausticsVariant(const State& s, const ShaderOptions& ps_opt) {
     ShaderOptions opt = ps_opt;
     opt.tex_flags[fcip::kCausticsOut] = fcip::kCausticsUnder;
-    Variant* v = EnsureVariant(s.ps, opt);
+    Variant* v = EnsureVariant(s.ps, opt, !Async());
     return v && (v->info.exports & 1) ? v : nullptr;
 }
 
@@ -4884,7 +4986,7 @@ void VulkanBackend::DrawCausticsUnder(const State& s, const StateKey& k, const B
     uk.ps = under;
     uk.alpha_to_coverage = 0;
     uk.caustics = 1;
-    VkPipeline pipeline = EnsurePipeline(uk);
+    VkPipeline pipeline = EnsurePipeline(uk, PipelinesLater());
     if (!pipeline) return;
     VkCommandBuffer cmd = Cmd();
     StateKey u = k;
@@ -5206,11 +5308,17 @@ void VulkanBackend::EndCountedDraw(uint32_t q) {
     if (q != UINT32_MAX) vkCmdEndQuery(Cmd(), query_pool_, q);
 }
 
+void VulkanBackend::LeftOut() {
+    NoteLeftOut();  // diag
+    for (uint32_t q : open_queries_) title_queries_[q].missed = true;
+}
+
 void VulkanBackend::BeginQuery(uint32_t q) {
     q %= kQuerySlots;
     TitleQuery& t = title_queries_[q];
     if (t.open) return;
     t.open = true;
+    t.missed = false;
     t.draws.clear();
     t.value = 0;
     open_queries_.push_back(q);
@@ -5228,6 +5336,10 @@ bool VulkanBackend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQuerySlots;
     TitleQuery& t = title_queries_[q];
     if (t.open || t.value > Completed()) return false;
+    if (t.missed) {
+        samples = kAllSeen;
+        return true;
+    }
     uint64_t sum = 0;
     for (uint32_t d : t.draws) {
         uint64_t n = 0;

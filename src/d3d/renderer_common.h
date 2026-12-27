@@ -11,6 +11,8 @@
 #include <dxgi1_6.h>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -34,6 +36,21 @@ bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
 
 constexpr float kNoMotion = 32768;  // the drawn motion's clear, and an unmatched draw's: the depth is reprojected there
+
+// render thread: until the build threads are done with a draw's shader, which take every spare core meanwhile
+void WaitBuilt(std::atomic<bool>& building);
+
+// what a query answers when a draw it counts was left out: more samples than any title target holds, so the game
+// never hides what it could not test
+constexpr uint32_t kAllSeen = 1u << 24;
+
+// diag: a draw left out, and the time a draw waited on a shader or pipeline; logged once a second when any
+void NoteLeftOut();
+struct WaitDiag {
+    bool pipeline = false;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~WaitDiag();
+};
 
 // how a draw past the volumetric fog's pass takes it, by its colour's blend factors
 uint8_t FogMode(uint32_t blend_control);

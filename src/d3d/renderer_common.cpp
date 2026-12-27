@@ -10,6 +10,8 @@
 
 #include "common/render_pass.h"
 #include "common/settings.h"
+#include "core/log.h"
+#include "d3d/shader_archive.h"
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 
@@ -98,6 +100,48 @@ float SdrWhiteNits(HMONITOR mon) {
         return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
     }
     return kDefaultPaperNits;
+}
+
+void WaitBuilt(std::atomic<bool>& building) {
+    constexpr uint32_t kBoostMs = 250;
+    BoostBuilds(kBoostMs);
+    building.wait(true, std::memory_order_acquire);
+}
+
+// diag
+namespace {
+uint32_t g_left_out = 0;
+uint32_t g_waits[2] = {};  // shaders, pipelines
+double g_wait_ms[2] = {};
+double g_longest_ms = 0;
+
+void LogDraws() {
+    static auto last = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(1)) return;
+    last = now;
+    const char* const kNames[] = {"menus", "async", "whole"};
+    LOGR("async: %u draws left out, %u shader waits %.0f ms, %u pipeline waits %.0f ms, longest %.0f ms, draws %s, "
+         "archive %d%%", g_left_out, g_waits[0], g_wait_ms[0], g_waits[1], g_wait_ms[1], g_longest_ms,
+         kNames[size_t(fcip::g_draws.load())], d3d::ShaderArchiveDone());
+    g_left_out = 0;
+    g_waits[0] = g_waits[1] = 0;
+    g_wait_ms[0] = g_wait_ms[1] = g_longest_ms = 0;
+}
+}  // namespace
+
+void NoteLeftOut() {
+    fcip::g_left_out++;
+    g_left_out++;
+    LogDraws();
+}
+
+WaitDiag::~WaitDiag() {
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    g_waits[pipeline]++;
+    g_wait_ms[pipeline] += ms;
+    g_longest_ms = std::max(g_longest_ms, ms);
+    LogDraws();
 }
 
 uint8_t FogMode(uint32_t blend_control) {

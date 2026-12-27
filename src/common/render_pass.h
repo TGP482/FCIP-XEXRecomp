@@ -1,5 +1,6 @@
 // the pass the renderer's pass submit (vtable +0x2C, 82367D68) is drawing
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -126,5 +127,11 @@ struct FirstFetch {
     bool colour = false;  // its blue is read: no normal map, which the game reads as wyx
 };
 FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords);
+
+// draws whose shaders or pipeline still build. Menus: left out for their shaders alone. Async: for either. Whole: none
+// is left out, the draw waits
+enum class Draws : uint8_t { Menus, Async, Whole };
+inline std::atomic<Draws> g_draws{Draws::Menus};
+inline std::atomic<uint32_t> g_left_out{0};  // draws left out so far
 
 }  // namespace fcip

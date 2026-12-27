@@ -244,6 +244,9 @@ struct Variant {
     ShaderInfo info;
     std::vector<uint8_t> dxbc;
     std::atomic<bool> building{false};  // compiling on a build thread; dxbc is read once it is done
+    Wanted wanted{0};
+    ComPtr<ID3D11DeviceChild> made;  // the build thread's shader object, until a draw takes it
+    ID3D11Device* made_on = nullptr;
 };
 
 // the variants this renderer built for a shader
@@ -253,10 +256,19 @@ struct DxbcShader final : ShaderHost {
 
 DxbcShader& Host(const Shader* s) { return static_cast<DxbcShader&>(*s->host[size_t(ShaderTarget::Dxbc)]); }
 
-// on a build thread when async
-void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
+// on a build thread when async, with dev the shader object too, as the driver's compile of it would stall a draw
+void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile, ComPtr<ID3D11Device> dev = nullptr) {
     if (!CompileHlsl(hlsl, profile, v.dxbc, ShaderTarget::Dxbc)) v.dxbc.clear();
+    if (dev && !v.dxbc.empty()) {
+        ComPtr<ID3D11VertexShader> vs;
+        ComPtr<ID3D11PixelShader> ps;
+        bool vertex = profile[0] == L'v';
+        if (vertex && SUCCEEDED(dev->CreateVertexShader(v.dxbc.data(), v.dxbc.size(), nullptr, &vs))) v.made = vs;
+        if (!vertex && SUCCEEDED(dev->CreatePixelShader(v.dxbc.data(), v.dxbc.size(), nullptr, &ps))) v.made = ps;
+        v.made_on = dev.Get();
+    }
     v.building.store(false, std::memory_order_release);
+    v.building.notify_all();
 }
 
 // the fixed function state a draw takes beyond its shaders
@@ -510,11 +522,14 @@ private:
     uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
 
     // shaders and states
-    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
-    Variant* FindVariant(Shader* s, const ShaderOptions& opt);
-    ID3D11VertexShader* VertexShader(const Variant& v);
-    ID3D11PixelShader* PixelShader(const Variant& v);
+    Variant* EnsureVariant(Shader* s, const ShaderOptions& opt, bool wait);
+    Variant* FindVariant(Shader* s, const ShaderOptions& opt, bool wait);
+    ID3D11VertexShader* VertexShader(Variant& v);
+    ID3D11PixelShader* PixelShader(Variant& v);
     bool Async() const { return app::Get().async_shaders && !cap_; }
+    // a draw may be left out while its shaders build
+    bool Skips() const { return Async() && fcip::g_draws != fcip::Draws::Whole; }
+    void LeftOut();
     ID3D11BlendState* BlendState(const StateKey& k);
     ID3D11DepthStencilState* DepthState(const StateKey& k);
     ID3D11RasterizerState* RasterState(const StateKey& k);
@@ -720,6 +735,7 @@ private:
     ComPtr<ID3D11DepthStencilState> pass_depth_[2];  // none, then clear_depth's: written always
     std::vector<ComPtr<ID3D11Query>> queries_ = std::vector<ComPtr<ID3D11Query>>(kQuerySlots);
     std::vector<uint8_t> open_ = std::vector<uint8_t>(kQuerySlots);
+    std::vector<uint8_t> missed_ = std::vector<uint8_t>(kQuerySlots);  // a draw it counts was left out
 
     // FCIP's passes, by where their HLSL and entry names live
     struct FullShaders {
@@ -1284,18 +1300,24 @@ void D3D11Backend::Adopt(Shader& s, const std::string&) {
     if (!host) host = std::make_unique<DxbcShader>();
 }
 
-Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
+// null when it failed to compile, or while it builds unless wait is set
+Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, bool wait) {
     LastVariant& last = last_variants_[s->stage == ShaderStage::Vertex ? 0 : 1];
     if (last.shader != s || std::memcmp(&last.opt, &opt, sizeof(opt)) != 0) {
-        last.variant = FindVariant(s, opt);
+        last.variant = FindVariant(s, opt, wait);
         last.shader = s;
         last.opt = opt;
     }
-    if (last.variant->building.load(std::memory_order_acquire)) return nullptr;
+    if (last.variant->building.load(std::memory_order_acquire)) {
+        Want(last.variant->wanted);
+        if (!wait) return nullptr;
+        WaitDiag diag;  // diag
+        WaitBuilt(last.variant->building);
+    }
     return last.variant->dxbc.empty() ? nullptr : last.variant;
 }
 
-Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
+Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, bool wait) {
     uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
     auto& v = Host(s).variants[key];
     if (v) return v.get();
@@ -1304,26 +1326,38 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     std::string hlsl = VariantHlsl(s->stage, s->code.data(), s->code.size(), opt, v->info, profile, ShaderTarget::Dxbc);
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
-    if (Async()) {
-        v->building = true;
-        Post([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
-    } else {
+    if (wait) {
+        WaitDiag diag;  // diag
         BuildVariant(*v, hlsl, profile);
+    } else {
+        v->building = true;
+        Want(v->wanted);
+        auto build = [variant = v.get(), hlsl = std::move(hlsl), profile, dev = dev_] {
+            BuildVariant(*variant, hlsl, profile, dev);
+        };
+        PostShader(std::move(build), v->wanted, opt.motion);
     }
     return v.get();
 }
 
-ID3D11VertexShader* D3D11Backend::VertexShader(const Variant& v) {
+// the build thread's object when it made one on this device, else made here
+ID3D11VertexShader* D3D11Backend::VertexShader(Variant& v) {
     auto [it, added] = vertex_shaders_.try_emplace(&v);
-    if (added && FAILED(dev_->CreateVertexShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
+    if (!added) return it->second.Get();
+    bool built = v.made && v.made_on == dev_.Get() && SUCCEEDED(v.made.As(&it->second));
+    v.made.Reset();
+    if (!built && FAILED(dev_->CreateVertexShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
         LOGE("D3D11: vertex shader failed");
     }
     return it->second.Get();
 }
 
-ID3D11PixelShader* D3D11Backend::PixelShader(const Variant& v) {
+ID3D11PixelShader* D3D11Backend::PixelShader(Variant& v) {
     auto [it, added] = pixel_shaders_.try_emplace(&v);
-    if (added && FAILED(dev_->CreatePixelShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
+    if (!added) return it->second.Get();
+    bool built = v.made && v.made_on == dev_.Get() && SUCCEEDED(v.made.As(&it->second));
+    v.made.Reset();
+    if (!built && FAILED(dev_->CreatePixelShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
         LOGE("D3D11: pixel shader failed");
     }
     return it->second.Get();
@@ -2086,9 +2120,11 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     caustics_view_ = s.ps && CausticsFlags(s, s.ps->info, ps_opt);
     bool blur_pass = s.ps && blur_ && s.ps->info.textures.size() <= fcip::kBlurOut;
     float blur = blur_pass ? PickBlur(s.ps->info, resolve, ps_opt) : 0;
-    Variant* vs = EnsureVariant(s.vs, vs_opt);
+    bool wait = !Skips();
+    Variant* vs = EnsureVariant(s.vs, vs_opt, wait);
     // no pixel shader: a depth only draw
-    Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
+    Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt, wait) : nullptr;
+    if (!vs || (s.ps && !ps)) LeftOut();
     if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
     ID3D11VertexShader* vso = VertexShader(*vs);
     ID3D11PixelShader* pso = ps ? PixelShader(*ps) : nullptr;
@@ -2106,8 +2142,8 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     if (bound.motion) {
         vs_opt.motion = true;
         ps_opt.motion = true;
-        Variant* mvs = EnsureVariant(s.vs, vs_opt);
-        Variant* mps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
+        Variant* mvs = EnsureVariant(s.vs, vs_opt, !Async());
+        Variant* mps = s.ps ? EnsureVariant(s.ps, ps_opt, !Async()) : nullptr;
         ID3D11VertexShader* mvso = mvs ? VertexShader(*mvs) : nullptr;
         ID3D11PixelShader* mpso = mps ? PixelShader(*mps) : nullptr;
         if (mvso && (!s.ps || mpso)) {
@@ -3198,7 +3234,7 @@ bool D3D11Backend::CausticsFlags(const State& s, const ShaderInfo& info, ShaderO
 ID3D11PixelShader* D3D11Backend::CausticsShader(const State& s, const ShaderOptions& ps_opt) {
     ShaderOptions opt = ps_opt;
     opt.tex_flags[fcip::kCausticsOut] = fcip::kCausticsUnder;
-    Variant* v = EnsureVariant(s.ps, opt);
+    Variant* v = EnsureVariant(s.ps, opt, !Async());
     return v && (v->info.exports & 1) ? PixelShader(*v) : nullptr;
 }
 
@@ -3507,6 +3543,11 @@ void D3D11Backend::CapShader(const Shader* sh, const ShaderOptions& opt, const V
 
 // Queries
 
+void D3D11Backend::LeftOut() {
+    NoteLeftOut();  // diag
+    for (uint32_t q = 0; q < kQuerySlots; q++) missed_[q] |= open_[q];
+}
+
 void D3D11Backend::BeginQuery(uint32_t q) {
     q %= kQuerySlots;
     if (!queries_[q]) {
@@ -3514,6 +3555,7 @@ void D3D11Backend::BeginQuery(uint32_t q) {
         if (FAILED(dev_->CreateQuery(&qd, &queries_[q]))) return;
     }
     open_[q] = 1;
+    missed_[q] = 0;
     ctx_->Begin(queries_[q].Get());
 }
 
@@ -3527,6 +3569,10 @@ void D3D11Backend::EndQuery(uint32_t q) {
 bool D3D11Backend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQuerySlots;
     if (open_[q] || !queries_[q]) return false;
+    if (missed_[q]) {
+        samples = kAllSeen;
+        return true;
+    }
     UINT64 count = 0;
     if (ctx_->GetData(queries_[q].Get(), &count, sizeof(count), 0) != S_OK) return false;
     samples = uint32_t(std::min<UINT64>(count, UINT32_MAX));
