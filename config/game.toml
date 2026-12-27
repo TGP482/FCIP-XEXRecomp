@@ -460,13 +460,6 @@ PhongDraw_Texture = 0x82504FB8    # binds a texture first
 PhongDraw_Entry = 0x825050F0      # a register save run straight into it
 PhongDraw_Constants = 0x825052B0  # sets a shader constant and a texture first
 
-# what src/game/achievement_toast.cpp reads and calls by address
-Hud_ShowHelp = 0x821FC620  # (hud, const std::wstring* text, 1), writes the HUD's help box
-Hud_HelpBox = 0x37C  # ai_contextual_1
-Hud_Selector = 0x32C  # ai_selector, whose i_item1 picture the icon copies
-UIElement_SetPicture = 0x82477458  # (element, child name crc, sprite)
-UIElement_SetText = 0x82477168  # (element, child name crc, const wchar_t*)
-
 # instruction hooks, defined in src/game/draw_distance.cpp
 
 # jump tables the scan cannot bound: the index's check is before a join 
@@ -556,6 +549,23 @@ regs = ["f10"]
 at = 0x822250F8
 call = "WholeFrameMsF10"
 regs = ["f10"]
+
+[[hook]]  # f0 = the time a movie sequence plays at, r31 the playing sequence, f31 the frame time
+at = 0x82342DF0
+call = "MovieTime"
+regs = ["r31", "f0", "f31"]
+
+[[hook]]  # f0 = the time an AI's scripted animation ended, the same for one that loops below
+at = 0x8230B690
+call = "AnimationEndTime"
+regs = ["f0"]
+after = true
+
+[[hook]]
+at = 0x8230B6D8
+call = "AnimationEndTime"
+regs = ["f0"]
+after = true
 
 [[hook]]  # f12 = 0.075, the least rise per call of a living entity's shown height stepping up
 at = 0x8254D6B4
@@ -908,10 +918,8 @@ sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
 0x82228290 = 0x82228CB8  # JoinMissingUserMap's lookup, its next instruction's stack offset changed
 0x8229D100 = 0x8229D380  # the fish's update, its registers changed
 
-# the game object lost 8 bytes before its loading screen, the HUD gained 4 before its selector
+# the game object lost 8 bytes before its loading screen
 [update.data]
 Game_LoadingScreen = 0x308
 Game_NoMenu = 0x371
 Game_Ui = 0x338
-Hud_HelpBox = 0x380
-Hud_Selector = 0x330

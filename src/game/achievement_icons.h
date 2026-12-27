@@ -1,4 +1,4 @@
-// default.xex: the SPA's achievement pictures as menu and HUD textures
+// default.xex: the SPA's achievement pictures as menu textures
 #pragma once
 #include <cstdint>
 #include <string>

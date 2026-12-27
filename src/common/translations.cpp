@@ -202,8 +202,6 @@ constexpr app::panel::Phrase kPhrases[] = {
     {"ENTER THE HOST'S IP ADDRESS",
      {"SAISISSEZ L'ADRESSE IP DE L'HÔTE", "IP-ADRESSE DES HOSTS EINGEBEN", "INSERISCI L'INDIRIZZO IP DELL'HOST",
       "INTRODUCE LA DIRECCIÓN IP DEL ANFITRIÓN"}},
-    {"Achievement unlocked:",
-     {"Succès débloqué :", "Erfolg freigeschaltet:", "Obiettivo sbloccato:", "Logro desbloqueado:"}},
     {"CREATE A PROFILE", {"CRÉER UN PROFIL", "PROFIL ERSTELLEN", "CREA UN PROFILO", "CREAR UN PERFIL"}},
     {"A PROFILE WITH THIS NAME EXISTS",
      {"UN PROFIL PORTE DÉJÀ CE NOM", "EIN PROFIL MIT DIESEM NAMEN EXISTIERT BEREITS",

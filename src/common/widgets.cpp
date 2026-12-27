@@ -257,19 +257,6 @@ void SetRect(uint32_t widget, const int16_t (&rect)[4]) {
     });
 }
 
-void MirrorX(uint32_t widget, int width, int screen) {
-    ForEachRect(widget, [&](uint32_t state) {
-        WriteS16(state + kTransformX, screen - width - ReadS16(state + kTransformX));
-    });
-}
-
-void SetPictureColour(uint32_t widget, uint32_t argb) {
-    constexpr uint32_t kPictureCorners = 0x28u;  // four ARGB, read by the picture draw (823C7D30)
-    ForEachRect(widget, [&](uint32_t state) {
-        for (uint32_t i = 0; i < 4; i++) Write32(state + kPictureCorners + i * 4, argb);
-    });
-}
-
 void ShiftRect(uint32_t widget, int dx) {
     ForEachRect(widget, [&](uint32_t state) {
         WriteS16(state + kRect, ReadS16(state + kRect) + dx);

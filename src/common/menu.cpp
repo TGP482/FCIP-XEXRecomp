@@ -143,7 +143,7 @@ enum RowId {
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
     kPadHoldAim, kGyroRecenter, kPlayer1, kPlayer2, kPlayer3, kPlayer4,
-    kPauseOnFocusLoss, kLanguage, kVibration, kAimAcceleration, kRenderer, kShaderCompilation
+    kPauseOnFocusLoss, kAchievementNotification, kLanguage, kVibration, kAimAcceleration, kRenderer, kShaderCompilation
 };
 
 constexpr Row kSettingsRows[] = {
@@ -190,10 +190,11 @@ constexpr Row kSettingsRows[] = {
      "Generates one, two or three frames between each two rendered ones (2X, 3X or 4X) with AMD FSR Frame Generation"},
     {Kind::Value, kShaderCompilation, "SHADER COMPILATION",
      "Compiles shaders on the loading screens, or asynchronously in the background as you play"},
-    {Kind::Heading, -1, "GENERAL", "Intros, pausing in the background, language and audio output"},
+    {Kind::Heading, -1, "GENERAL", "Intros, pausing in the background, achievement popups, language and audio output"},
     {Kind::Value, kSkipIntros, "SKIP INTROS", "Skips the Ubisoft logo, the branding plate and the intro movie"},
     {Kind::Value, kPauseOnFocusLoss, "PAUSE ON FOCUS LOSS",
      "Pauses the game and its sound while the window is in the background or minimized, never in a network game"},
+    {Kind::Value, kAchievementNotification, "ACHIEVEMENT NOTIFICATION", "Shows a popup when you unlock an achievement"},
     {Kind::Value, kLanguage, "LANGUAGE", "The game's language, automatic follows the Windows display language"},
     {Kind::Value, kAudioOutput, "AUDIO OUTPUT",
      "Mono, stereo or 5.1 surround, automatic follows the speakers set up in Windows"},
@@ -672,6 +673,10 @@ void StepRow(int id, int step, app::Settings& s, char (&text)[64]) {
             Flip(s.pause_on_focus_loss, step);
             std::snprintf(text, sizeof(text), "%s", OnOff(s.pause_on_focus_loss));
             break;
+        case kAchievementNotification:
+            Flip(s.achievement_notification, step);
+            std::snprintf(text, sizeof(text), "%s", OnOff(s.achievement_notification));
+            break;
         case kLanguage:
             StepLanguage(s, step, text);
             break;
@@ -816,6 +821,7 @@ void RestoreSettings() {
     s.audio_output = def.audio_output;
     s.push_to_talk = def.push_to_talk;
     s.pause_on_focus_loss = def.pause_on_focus_loss;
+    s.achievement_notification = def.achievement_notification;
     s.language = def.language;
     s.custom_textures = def.custom_textures;
     s.dump_textures = def.dump_textures;
@@ -1026,7 +1032,7 @@ void InitMenu() {
         .selected_text = kText,
     });
     AddPhrases();
-    // FSR has its own range, and the game draws the counter and the achievement popup itself
+    // FSR has its own range, and the game draws the counter itself
     auto resolution_and_fov = [] { DrawSettings(kRenderResolution, kViewmodelFov); };
     panel::AddRows({"RENDER RESOLUTION", resolution_and_fov, RestoreSettings, true});
     panel::AddRows({"FPS COUNTER", [] { DrawSettings(kFpsCounter, kFpsCounter); }, nullptr, true});
@@ -1034,7 +1040,6 @@ void InitMenu() {
     panel::AddRows({"MSAA", [] { DrawSettings(kAntiAliasing, kSmaa); }, nullptr, true});
     panel::AddRows({"ANISOTROPIC FILTERING", [] { DrawSettings(kShadowResolution, kShaderCompilation); }, nullptr});
     panel::AddRows({"GENERAL", [] { DrawSettings(kSkipIntros, kSkipIntros); }, nullptr});
-    panel::AddRows({"ACHIEVEMENT NOTIFICATION", nullptr, nullptr, true});
     panel::AddRows({"AUDIO OUTPUT", DrawJoinIp, nullptr});
     // in the pages' order
     panel::AddTab({"MOUSE AND KEYBOARD", DrawPage<kKeyboardPage>, RestorePage<kKeyboardPage>});

@@ -170,6 +170,44 @@ PPC_FUNC(GUEST(Animation_Step)) {
     W8(animation + kAnimationStepped, 1);
 }
 
+// Movies
+
+// A movie sequence plays each frame at the time its last frame ended, a console frame behind the characters and the
+// camera. At uneven high frame rates that lag was a different length every frame, so what a sequence moves, like the
+// jetski Val rides in the intro, shook against the view. It now always plays a console frame behind.
+
+// a playing sequence: the sequence, then its time
+constexpr uint32_t kSequenceEnd = 0x3C;
+constexpr float kPastStart = 0.0001f;  // a key right at the start would fire again at the same time
+
+struct Movie {
+    float start = 0.0f;
+    float now = 0.0f;
+};
+
+static std::unordered_map<uint32_t, Movie> g_movies;  // by playing sequence
+
+// r31 the playing sequence, f31 the frame time, f0 the time it plays at, about to be stored
+void MovieTime(PPCContext& ctx, uint8_t*) {
+    Movie& movie = g_movies[uint32_t(ctx.r[31])];
+    float last = float(ctx.f[0]);
+    bool started = last == 0.0f || last != movie.now;  // or was sent elsewhere
+    if (started) movie.start = last;
+    movie.now = float(ctx.f[0] + ctx.f[31]);
+    // its last frame keeps the game's time for the keys at the end
+    if (started || movie.now > GF(R32(uint32_t(ctx.r[31])) + kSequenceEnd)) return;
+    ctx.f[0] = std::max(movie.now - float(fcip::kConsoleFrame), movie.start + kPastStart);
+}
+
+// Animation ends
+
+// A scripted scene plays an AI's next animation on the first tick past the last one's end. An end within a millisecond
+// before a tick was missed until the next, and the idle played instead, like Val rising off her jetski in the intro.
+// The end now takes the last tick's time.
+
+// f0 = the game time just loaded
+void AnimationEndTime(PPCContext& ctx, uint8_t*) { ctx.f[0] = g_tick_time; }
+
 // Step ups
 
 // A living entity's position query eases the shown height up a step by at least 0.075 per call, a rate tuned to the

@@ -82,6 +82,7 @@ const app::GameInfo app::kGame = {
     .pad = Pad,
     .rumble = fcip::GameRumble,
     .talk_key = TalkKey,
+    .achievements = app::panel::ShowAchievements,  // the popup's pictures load only with it
     .picture_font = kEditor ? nullptr : fcip::MenuFont,  // the editor's own panels would get it too
     .compiler_colours = {
         .background = Argb(fcip::kPanelBg),

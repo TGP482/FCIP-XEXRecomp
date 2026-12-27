@@ -764,7 +764,7 @@ void OpenNative(PPCContext& ctx, uint8_t* base, uint32_t page, int mode, PPCFunc
 constexpr uint32_t kCrcNavigation = 0xDEB8BA8Bu;  // A_Navigation
 constexpr uint32_t kCrcBackText = 0xF3EC853Bu;    // B_Text, empty on P_Main
 constexpr uint32_t kElementAreaShown = 0x30u;
-constexpr const char* kWatermark = "XEX Recomp V2";
+constexpr const char* kWatermark = "XEX Recomp V3";
 
 void SetWatermark(PPCContext& ctx, uint32_t page) {
     if (Read32(page + kPageNameCrc) != kCrcMainPage) return;

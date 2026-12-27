@@ -420,6 +420,23 @@ at = 0x821F3B0C
 call = "WholeFrameMsF10"
 regs = ["f10"]
 
+[[hook]]  # f0 = the time a movie sequence plays at, r31 the playing sequence, f31 the frame time
+at = 0x823A6324
+call = "MovieTime"
+regs = ["r31", "f0", "f31"]
+
+[[hook]]  # f0 = the time an AI's scripted animation ended, the same for one that loops below
+at = 0x822FA0F8
+call = "AnimationEndTime"
+regs = ["f0"]
+after = true
+
+[[hook]]
+at = 0x822FA140
+call = "AnimationEndTime"
+regs = ["f0"]
+after = true
+
 [[hook]]  # f12 = 0.075, the least rise per call of a living entity's shown height stepping up
 at = 0x82447A7C
 call = "StepUpRate"
