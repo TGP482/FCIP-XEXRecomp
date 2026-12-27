@@ -438,6 +438,11 @@ at = 0x82400270
 call = "RestoreEmitterCount"
 regs = []
 
+[[hook]]  # f0 = the period a particle spawns others at, f13 its age, f12 when it is due, r27 itself an update ago
+at = 0x82400D80
+call = "SpawnFromParticle"
+regs = ["f0", "f12", "f13", "r27"]
+
 [[hook]]  # f1 = the frame time in the path point arrival test
 at = 0x822ECDFC
 call = "ArrivalFrameTime"

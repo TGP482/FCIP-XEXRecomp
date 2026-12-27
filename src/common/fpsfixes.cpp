@@ -212,10 +212,12 @@ PPC_FUNC(GUEST(Player_SetLadder)) {
 // first frame) keeps the full count, as the console spawned it at once.
 
 constexpr uint32_t kEmitterParams = 0x8;
-constexpr uint32_t kParamsCount = 0xD4;  // particles per spawn
+constexpr uint32_t kParamsCount = 0xD4;   // particles per spawn
+constexpr uint32_t kParamsPeriod = 0xE8;  // seconds between spawns, 0 for every update
 
 struct EmitterSpawns {
     uint64_t frame = 0;  // the timer frame of the last spawn, 0 for none
+    double at = 0.0;     // and its game time
     double carry = 0.0;
 };
 
@@ -227,15 +229,23 @@ static uint32_t g_count = 0;
 void ScaleEmitterCount(PPCContext& ctx, uint8_t*) {
     double frame = ctx.f[1];
     uint32_t emitter = uint32_t(ctx.r[3]);
+    uint32_t params = R32(emitter + kEmitterParams);
     EmitterSpawns& spawns = g_spawns[emitter];
     bool streaming = spawns.frame != 0 && g_frames - spawns.frame <= 1;
+    // a period under a console frame spawned once a frame there
+    float period = GF(params + kParamsPeriod);
+    if (period > 0.0f && period < fcip::kConsoleFrame) {
+        frame = g_game_seconds - spawns.at;
+        streaming = spawns.frame != 0 && frame < fcip::kConsoleFrame;
+    }
     spawns.frame = g_frames;
+    spawns.at = g_game_seconds;
     if (!streaming) {
         spawns.carry = 0.0;
         return;
     }
     if (frame >= fcip::kConsoleFrame) return;  // the spawn thins itself below 30 fps
-    g_params = R32(emitter + kEmitterParams);
+    g_params = params;
     g_count = R32(g_params + kParamsCount);
     double& carry = spawns.carry;
     double count = g_count * frame / fcip::kConsoleFrame + carry;
@@ -249,6 +259,25 @@ void RestoreEmitterCount(PPCContext&, uint8_t*) {
     if (!g_params) return;
     W32(g_params + kParamsCount, g_count);
     g_params = 0;
+}
+
+// Particles from particles
+
+// A particle that spawns others without a period, as a bullet hit's dust does, spawns them every update, so at high
+// frame rates the dust was several times too thick. It now spawns them once per console frame of its age.
+
+constexpr uint32_t kParticleAge = 0x34;
+constexpr int kChildDue = kEditor ? 12 : 5;
+constexpr int kChildAge = kEditor ? 13 : 6;
+constexpr int kChildOld = kEditor ? 27 : 23;
+
+static double ConsoleFramesBegun(double seconds) { return std::ceil(seconds / fcip::kConsoleFrame - 0.01); }
+
+// f0 = the period, kChildAge the particle's age, past kChildDue to spawn, kChildOld the particle an update ago
+void SpawnFromParticle(PPCContext& ctx, uint8_t*) {
+    if (ctx.f[0] >= fcip::kConsoleFrame) return;
+    double before = GF(uint32_t(ctx.r[kChildOld]) + kParticleAge);
+    if (ConsoleFramesBegun(ctx.f[kChildAge]) == ConsoleFramesBegun(before)) ctx.f[kChildAge] = ctx.f[kChildDue];
 }
 
 // AI path arrival
