@@ -523,7 +523,7 @@ PPC_FUNC(GUEST(VirtualKeyboard_Update)) {
 // kept aside so the pose isn't pushed ahead as well. The last tick falls short of its time by up to a step, so bodies
 // that leave time over are shown a step late: running on past the last tick missed the turn that came next and snapped
 // back at every tick. The last tick's pose and time over are put back before the world steps again. A body the game
-// moves itself shows as moved. The independent list (particles, ropes, cloth) still steps every frame.
+// moves itself shows as moved.
 // The engine rebuilds a vehicle's wheel parts from each wheel's suspension length, spin and steering whenever the game
 // sends a drive action, which a driver does every frame, so blended parts went back to the last tick's. The wheels'
 // length and spin are blended instead and the parts rebuilt from them.
@@ -961,9 +961,6 @@ void WalkSpeed(PPCContext& ctx, uint8_t*) {
     WriteFloats(stack + kStackWalkSpeed, speed);
 }
 
-// f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
-void IndependentStep(PPCContext& ctx, uint8_t*) { ctx.f[26] = ctx.f[21]; }
-
 PPC_EXTERN_FUNC(GUEST_ORIG(RigidEntity_StartStep));
 
 // (entity, f1 step) frames between ticks step by 0, which would drop the time over the last tick owes the next
@@ -988,6 +985,15 @@ struct Ragdoll {
 };
 
 static std::unordered_map<uint32_t, Ragdoll> g_ragdolls;
+static double g_world_frame = 0.0;  // the frame time the world was given
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Ragdoll_StartStep));
+
+// (ragdoll, f1 step) its clock runs every frame, not on the world's ticks
+PPC_FUNC(GUEST(Ragdoll_StartStep)) {
+    ctx.f[1] = g_world_frame;
+    GUEST_ORIG(Ragdoll_StartStep)(ctx, base);
+}
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Ragdoll_Step));
 
@@ -1034,6 +1040,158 @@ static void ShowRagdolls(uint32_t world) {
     std::erase_if(g_ragdolls, [](const auto& entry) { return entry.second.seen != g_frames; });
 }
 
+// Grenades, ropes and cloth
+
+// The drag, bounces and stretch of grenades, rockets, ropes and cloth depend on their step, and every step a grenade
+// touches something shortens its fuse. They now step on the 30 fps ticks too, shown blended between the last two.
+// Scripts see a particle's hit once the frame shows it there.
+
+// CParticleEntity: the number of its newest hit and each one's age in seconds
+constexpr uint32_t kParticleNewestHit = 0x330;
+constexpr uint32_t kParticleHitAge = 0x228;
+constexpr uint32_t kHitSize = 0x50;
+constexpr uint32_t kHits = 4;
+constexpr float kNoHit = 1e10f;
+// CRopeEntity: its segment count and points
+constexpr uint32_t kRopeSegments = 0x150;
+constexpr uint32_t kRopePoints = 0x160;
+constexpr uint32_t kRopePointSize = 0x88;
+// CSoftEntity: its vertices, up to their end, and a vertex's position and normal
+constexpr uint32_t kClothVertices = 0x124;
+constexpr uint32_t kClothEnd = 0x128;
+constexpr uint32_t kClothVertexSize = 0x78;
+constexpr uint32_t kClothPosition = 0x1C;
+constexpr uint32_t kClothNormal = 0x58;
+
+struct Hits {
+    uint32_t newest;
+    std::array<float, kHits> ages;
+    bool operator==(const Hits&) const = default;
+};
+
+struct LooseState {
+    Body body;
+    std::vector<Position> points;  // a rope's or cloth's
+    Hits hits;                     // a particle's
+};
+
+struct LooseBody {
+    LooseState before;
+    LooseState after;  // the last tick
+    LooseState shown;
+};
+
+static std::unordered_map<uint32_t, LooseBody> g_loose_bodies;
+
+static bool IsParticle(uint32_t entity) { return R32(entity) == SYM_ParticleEntity_vtable; }
+static bool IsRope(uint32_t entity) { return R32(entity) == SYM_RopeEntity_vtable; }
+static bool IsCloth(uint32_t entity) { return R32(entity) == SYM_SoftEntity_vtable; }
+
+// the address of every point of a rope or cloth
+template <class Visit>
+static void ForPoints(uint32_t entity, Visit visit) {
+    if (IsRope(entity)) {
+        uint32_t at = R32(entity + kRopePoints);
+        int32_t segments = at ? int32_t(R32(entity + kRopeSegments)) : -1;
+        for (int32_t i = 0; i <= segments; i++, at += kRopePointSize) visit(at);
+    } else if (IsCloth(entity)) {
+        uint32_t end = R32(entity + kClothEnd);
+        for (uint32_t at = R32(entity + kClothVertices); at < end; at += kClothVertexSize) {
+            visit(at + kClothPosition);
+            visit(at + kClothNormal);
+        }
+    }
+}
+
+static LooseState ReadLoose(uint32_t entity) {
+    LooseState state{ReadBody(entity), {}, {}};
+    ForPoints(entity, [&state](uint32_t at) { state.points.push_back(ReadFloats<3>(at)); });
+    if (!IsParticle(entity)) return state;
+    state.hits.newest = R32(entity + kParticleNewestHit) % kHits;
+    for (uint32_t i = 0; i < kHits; i++) state.hits.ages[i] = GF(entity + kParticleHitAge + i * kHitSize);
+    return state;
+}
+
+static void WriteHits(uint32_t entity, const Hits& hits) {
+    W32(entity + kParticleNewestHit, hits.newest);
+    for (uint32_t i = 0; i < kHits; i++) WF(entity + kParticleHitAge + i * kHitSize, hits.ages[i]);
+}
+
+template <class Visit>
+static void ForLooseEntities(uint32_t world, Visit visit) {
+    ForEntities(world + kWorldIndependent, [&visit](uint32_t entity) {
+        if (IsParticle(entity) || IsRope(entity) || IsCloth(entity)) visit(entity);
+    });
+}
+
+template <class Visit>
+static void ForLooseBodies(uint32_t world, Visit visit) {
+    ForLooseEntities(world, [&visit](uint32_t entity) {
+        auto found = g_loose_bodies.find(entity);
+        if (found != g_loose_bodies.end()) visit(entity, found->second);
+    });
+}
+
+// the last tick's state back where it is still as shown
+static void RestoreLooseBodies(uint32_t world) {
+    ForLooseBodies(world, [](uint32_t entity, LooseBody& loose) {
+        LooseState now = ReadLoose(entity);
+        if (IsParticle(entity) && now.hits == loose.shown.hits) WriteHits(entity, loose.after.hits);
+        if (now.body != loose.shown.body || now.points != loose.shown.points) return;
+        for (size_t i = 0; i < now.body.size(); i++) WriteBodyPose(entity, i, loose.after.body[i]);
+        auto point = loose.after.points.begin();
+        ForPoints(entity, [&point](uint32_t at) { WriteFloats(at, *point++); });
+    });
+}
+
+static void TickLooseBodies(uint32_t world, std::unordered_map<uint32_t, LooseState>& before) {
+    std::unordered_map<uint32_t, LooseBody> ticked;
+    ForLooseEntities(world, [&](uint32_t entity) {
+        auto found = before.find(entity);
+        if (found == before.end()) return;
+        LooseState after = ReadLoose(entity);
+        // the tick's own hits took the place of the oldest
+        Hits& hits = found->second.hits;
+        for (uint32_t i = after.hits.newest; i != hits.newest; i = (i + kHits - 1) % kHits) hits.ages[i] = kNoHit;
+        ticked[entity] = {found->second, after, after};
+    });
+    g_loose_bodies = std::move(ticked);
+}
+
+static void ShowLooseBodies(uint32_t world) {
+    ForLooseBodies(world, [](uint32_t entity, LooseBody& loose) {
+        LooseState now = ReadLoose(entity);
+        bool moved = now.body != loose.after.body || now.points != loose.after.points;  // by the game
+        bool changed = loose.before.body.size() != now.body.size() || loose.before.points.size() != now.points.size();
+        if (moved || changed) {
+            loose.before.body = loose.after.body = now.body;
+            loose.before.points = loose.after.points = now.points;
+        }
+        float t = AiTickPart();
+        if (IsParticle(entity)) {
+            Hits& hits = loose.before.hits;
+            if (g_ai_tick == 0.0) {
+                for (float& age : hits.ages) age += float(g_world_frame);
+            }
+            if (hits.ages[hits.newest] == 0.0f) t = 0.0f;  // stays where it hit for the frame scripts see it
+            WriteHits(entity, hits);
+        }
+        for (size_t i = 0; i < now.body.size(); i++) {
+            WriteBodyPose(entity, i, Blend(loose.before.body[i], loose.after.body[i], t));
+        }
+        size_t i = 0;
+        ForPoints(entity, [&](uint32_t at) {
+            Position point;
+            for (int axis = 0; axis < 3; axis++) {
+                point[axis] = std::lerp(loose.before.points[i][axis], loose.after.points[i][axis], t);
+            }
+            WriteFloats(at, point);
+            i++;
+        });
+        loose.shown = ReadLoose(entity);
+    });
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(PhysicalWorld_TimeStep));
 
 // (world, f1 frame time)
@@ -1045,18 +1203,26 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     for (uint32_t player : fcip::SlotPlayers()) ListLivingBody(PlayerPhysics(player));
     RestoreLivingBodies(world);
     RestoreRagdolls(world);
+    RestoreLooseBodies(world);
+    g_world_frame = frame_time;
     WF(world + kWorldGranularity, kTick);
     WF(world + kWorldCarry, float(g_ai_tick - frame_time));  // the world adds the frame time and rounds to ticks
     std::unordered_map<uint32_t, Sample> before;
     ForTickedEntities(world, [&before](uint32_t entity) {
         before[entity] = Sample{ReadBody(entity), ReadWheels(entity), GF(entity + kEntityTimeOver), 0.0f};
     });
+    std::unordered_map<uint32_t, LooseState> loose_before;
+    if (g_ai_tick > 0.0) {
+        ForLooseEntities(world, [&loose_before](uint32_t entity) { loose_before[entity] = ReadLoose(entity); });
+    }
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
     ShowLivingBodies(ctx, world, g_ai_tick > 0.0);
     if (g_ai_tick > 0.0) g_ticked = TickBodies(world, before, float(g_ai_tick));
     HideTimeOver(world);
     ShowTicked(ctx, world, float(g_ai_carry));
     ShowRagdolls(world);
+    if (g_ai_tick > 0.0) TickLooseBodies(world, loose_before);
+    ShowLooseBodies(world);
 }
 
 // Boats

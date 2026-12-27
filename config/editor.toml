@@ -189,7 +189,8 @@ Character_SetTwist = 0x8219BD30
 # CryEntitySystem: turns a character's head, (entity, slot, rotation, f1 weight)
 Character_SetLook = 0x8219BD80
 
-# CryPhysics: a ragdoll's step, (ragdoll, f1 step)
+# CryPhysics: a ragdoll's step start and step, (ragdoll, f1 step)
+Ragdoll_StartStep = 0x824159D0
 Ragdoll_Step = 0x8241D7A0
 
 # CryPhysics: places a wheeled vehicle's wheel parts from its wheels, (entity)
@@ -287,8 +288,11 @@ Renderer_pointer = 0x828C7A34
 # CrySystem, the frame clock: the timer
 Timer = 0x828C72A8
 
-# CryPhysics: a wheeled vehicle's
+# CryPhysics: a wheeled vehicle's, a particle's, a rope's and cloth's
 WheeledVehicleEntity_vtable = 0x82009CF0
+ParticleEntity_vtable = 0x82009B90
+RopeEntity_vtable = 0x82009920
+SoftEntity_vtable = 0x82009840
 
 # CryScriptSystem: the names of the frame time and the time scripts read
 ScriptFrameTime_name = 0x82004D98  # "_frametime"
@@ -602,11 +606,6 @@ regs = ["f0"]
 at = 0x8224D200
 call = "CirclingView"
 regs = ["f0"]
-
-[[hook]]  # f26 = the rigid bodies' step, f21 = the frame time, before the independent list steps
-at = 0x823344C8
-call = "IndependentStep"
-regs = ["f26", "f21"]
 
 [[hook]]  # r7 = whether entity scripts update, r31 the entity, before its OnUpdate
 at = 0x8212945C
