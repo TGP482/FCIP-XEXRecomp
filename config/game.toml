@@ -242,6 +242,9 @@ PhysicalWorld_TimeStep = 0x825139C8
 # CryPhysics: a rigid body's step start, (entity, f1 step)
 RigidEntity_StartStep = 0x825455C0
 
+# CryGame: a flock's birds or fish move, once a frame, (flock)
+Flock_Update = 0x8229E000
+
 # CryGame: a boat's water, before each of its physics steps, (vehicle, f1 step)
 Boat_WaterStep = 0x821E64E8
 
@@ -762,25 +765,22 @@ call = "NetTurnShare"
 regs = ["f12"]
 after = true
 
-[[hook]]  # r3 = the number a bird rolls for a new place to fly to
-at = 0x8229CA8C
-call = "FlockRoll"
-regs = ["r3"]
+[[hook]]  # f1 = the time a flock moves by
+at = 0x8229E130
+call = "FlockTime"
+regs = ["f1"]
 
-[[hook]]  # r3 = the number a fish rolls to dart aside
-at = 0x8229D6DC
-call = "FlockRoll"
-regs = ["r3"]
+[[hook]]  # before a live bird moves, on to its animation between ticks
+at = 0x8229C2B4
+call = "BoidWaits"
+on_true = 0x8229C640
+regs = []
 
-[[hook]]  # f0 = that dart's strength
-at = 0x8229D728
-call = "FishDart"
-regs = ["f0"]
-
-[[hook]]  # f13 = how far off its way a fish strays
-at = 0x8229D578
-call = "FishStray"
-regs = ["f13"]
+[[hook]]  # before a fish moves
+at = 0x8229D100
+call = "BoidWaits"
+on_true = "ret"
+regs = []
 
 [[hook]]  # before an entity's client OnUpdate, once its server one ran
 at = 0x820BEB44
@@ -895,9 +895,7 @@ sha1 = "9ce465a90221091a3bb3a867a7670d5567a6e362"
 
 [update.addresses]
 0x82228290 = 0x82228CB8  # JoinMissingUserMap's lookup, its next instruction's stack offset changed
-0x8229D578 = 0x8229D858  # the fish's FishStray, FlockRoll and FishDart, their function's registers changed
-0x8229D6DC = 0x8229D9BC
-0x8229D728 = 0x8229DA08
+0x8229D100 = 0x8229D380  # the fish's update, its registers changed
 
 # the game object lost 8 bytes before its loading screen, the HUD gained 4 before its selector
 [update.data]

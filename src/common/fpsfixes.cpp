@@ -1465,19 +1465,68 @@ PPC_FUNC(GUEST(Boat_WaterStep)) {
 
 // Birds and fish
 
-// Each update a bird has a 1 in 80 chance to pick a new place to fly to and a fish 1 in 40 to dart aside, so both
-// happened far too often at high frame rates. They now roll on the 30 fps ticks, and a dart keeps its strength.
+// Birds and fish turn, stray, slow down and roll for new places once a frame, so all of it changed with the frame rate.
+// They now fly and swim on the 30 fps ticks, shown blended between the last two.
 
-// r3 = the number just rolled, 0 never takes the chance
-void FlockRoll(PPCContext& ctx, uint8_t*) {
-    if (g_ai_tick == 0.0) ctx.r[3] = 0;
+// CFlock: its birds or fish, up to the next field
+constexpr uint32_t kFlockBoids = 0x10;
+constexpr uint32_t kFlockBoidsEnd = 0x14;
+constexpr uint32_t kBoidMotion = 0xC;  // position, heading, push, speed and bank
+constexpr float kBoidLeap = 5.0f;      // metres, more than one moves in a tick: it was put elsewhere
+
+using Motion = std::array<float, 11>;
+
+struct Boid {
+    Motion before;
+    Motion after;  // the last tick
+    Motion shown;
+};
+
+static std::unordered_map<uint32_t, Boid> g_boids;
+
+template <class Visit>
+static void ForBoids(uint32_t flock, Visit visit) {
+    for (uint32_t at = R32(flock + kFlockBoids); at != R32(flock + kFlockBoidsEnd); at += 4) visit(R32(at));
 }
 
-// f0 = a dart's acceleration, which lasts one update
-void FishDart(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFrames()); }
+static Motion BlendMotion(const Boid& boid) {
+    bool leapt = false;
+    for (int i = 0; i < 3; i++) leapt |= std::fabs(boid.after[i] - boid.before[i]) > kBoidLeap;
+    if (leapt) return boid.after;
+    Motion shown;
+    for (size_t i = 0; i < shown.size(); i++) shown[i] = std::lerp(boid.before[i], boid.after[i], AiTickPart());
+    return shown;
+}
 
-// f13 = how far off its way a fish strays at random each update, which many small steps mostly cancel out
-void FishStray(PPCContext& ctx, uint8_t*) { ctx.f[13] = float(ctx.f[13] / std::sqrt(ConsoleFrames())); }
+// before a bird or fish moves, true between ticks
+bool BoidWaits(PPCContext&, uint8_t*) { return g_ai_tick == 0.0; }
+
+// f1 = the time a flock moves by
+void FlockTime(PPCContext& ctx, uint8_t*) { ctx.f[1] = g_ai_tick; }
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Flock_Update));
+
+// (flock)
+PPC_FUNC(GUEST(Flock_Update)) {
+    uint32_t flock = uint32_t(ctx.r[3]);
+    ForBoids(flock, [](uint32_t address) {
+        Boid& boid = g_boids[address];
+        Motion now = ReadFloats<11>(address + kBoidMotion);
+        bool moved = now != boid.shown;  // by the game
+        if (!moved) {
+            now = boid.after;
+            WriteFloats(address + kBoidMotion, now);
+        }
+        if (moved || g_ai_tick > 0.0) boid.before = now;
+    });
+    GUEST_ORIG(Flock_Update)(ctx, base);
+    ForBoids(flock, [](uint32_t address) {
+        Boid& boid = g_boids[address];
+        boid.after = ReadFloats<11>(address + kBoidMotion);
+        boid.shown = BlendMotion(boid);
+        WriteFloats(address + kBoidMotion, boid.shown);
+    });
+}
 
 // Engine revs
 
