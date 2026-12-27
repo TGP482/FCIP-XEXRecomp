@@ -162,11 +162,15 @@ Player_SetLadder = 0x82162430
 # CryAnimation, MORE: a model's animation step
 Animation_Step = 0x825DA2D0
 
-# CrySystem, the frame clock: the millisecond clock, the timer's time source and its update
+# CrySystem, the frame clock: the millisecond clock, the timer's time source, its update and its frame time
 Clock_Get = 0x8239EE38
 Clock_Ms = 0x824EF878
 Timer_Now = 0x823AF380
 Timer_Update = 0x823AF3C0
+Timer_FrameTime = 0x823AF4E0
+
+# CrySystem: the render thread
+Render_Thread = 0x823119D8
 
 # CryPhysics: the physical world's step, (world, f1 frame time)
 PhysicalWorld_TimeStep = 0x823339A0
@@ -207,6 +211,9 @@ AISystem_Update = 0x821C8A88
 
 # CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
 AIPlayer_Update = 0x8225E0E0
+
+# CryGame: fades an AI character's scripted animation in or out, (fade, entity, f1 time)
+AIPlayer_FadePose = 0x822B5B80
 
 # CryGame: sets the angles a character is drawn at from its entity's, (player)
 Player_SetDrawAngles = 0x82144550
@@ -294,8 +301,9 @@ ObjManager_pointer = 0x828C7990
 RenderTargets_Depth = 0x828C7B4C
 Renderer_pointer = 0x828C7A34
 
-# CrySystem, the frame clock: the timer
+# CrySystem, the frame clock: the timer; the movie system
 Timer = 0x828C72A8
+MovieSystem_pointer = 0x828C7204
 
 # CryPhysics: a wheeled vehicle's, a particle's, a rope's and cloth's
 WheeledVehicleEntity_vtable = 0x82009CF0
@@ -419,6 +427,15 @@ regs = ["f10"]
 at = 0x821F3B0C
 call = "WholeFrameMsF10"
 regs = ["f10"]
+
+[[hook]]  # the render thread is about to be started on the frame
+at = 0x82311B9C
+call = "FrameHandedOver"
+
+[[hook]]  # r27 = the movie system's screen effects, just loaded to be drawn
+at = 0x82285774
+call = "MovieScreen"
+regs = ["r27"]
 
 [[hook]]  # f0 = the time a movie sequence plays at, r31 the playing sequence, f31 the frame time
 at = 0x823A6324

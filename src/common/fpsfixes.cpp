@@ -43,6 +43,8 @@ static double g_tick_time = 0.0;  // the timer's game time at the last tick, by 
 static uint64_t g_tick_frame = 0;  // the frame of the last AI tick and of the one before
 static uint64_t g_tick_frame_before = 0;
 static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
+static double g_drawn_seconds = 0.0;  // the frame time of the frame being drawn
+static thread_local bool t_drawing = false;  // the game's render thread
 
 static double GuestDouble(uint32_t va) {
     uint64_t raw = R64(va);
@@ -57,7 +59,7 @@ static void WriteGuestDouble(uint32_t va, double value) {
     W64(va, raw);
 }
 
-double fcip::FrameTime() { return GuestDouble(SYM_Timer + kTimerFrame); }
+double fcip::FrameTime() { return t_drawing ? g_drawn_seconds : GuestDouble(SYM_Timer + kTimerFrame); }
 
 // Runs the guest call with the timer reading the tick's own time and the time since the last. The frame's comes up to a
 // frame after its tick, so waits of whole console frames, as 0.1 s, often took one tick more.
@@ -136,6 +138,43 @@ PPC_FUNC(GUEST(Timer_Update)) {
 // the frame time in milliseconds just before the menus and the UI truncate it
 void WholeFrameMsF10(PPCContext& ctx, uint8_t*) { ctx.f[10] = g_frame_ms; }
 void WholeFrameMsF13(PPCContext& ctx, uint8_t*) { ctx.f[13] = g_frame_ms; }
+
+// Render thread
+
+// The render thread draws a frame while the game already works on the next. At high frame rates the two overlapped, so
+// it could read the AI tick's longer frame time, and a movie's screen effects while they were being worked out again:
+// the black went missing for a frame as Jack falls asleep in the intro. It now reads both as they were when its frame
+// was handed over.
+
+constexpr uint32_t kMovieScreen = 0x68;  // the movie system's blur, screen fade and depth of field
+constexpr uint32_t kMovieScreenSize = 0x5C;
+
+static uint32_t g_movie_screen = 0;  // the drawn frame's copy
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Render_Thread));
+PPC_EXTERN_FUNC(GUEST_ORIG(Timer_FrameTime));
+
+// the last frame is drawn and the render thread is about to start on this one
+void FrameHandedOver(PPCContext&, uint8_t*) {
+    if (!g_movie_screen) g_movie_screen = mem::AllocSystem(kMovieScreenSize);
+    g_drawn_seconds = fcip::FrameTime();
+    uint32_t screen = R32(SYM_MovieSystem_pointer) + kMovieScreen;
+    for (uint32_t i = 0; i < kMovieScreenSize; i += 4) W32(g_movie_screen + i, R32(screen + i));
+}
+
+// r27 = the movie system's screen effects, about to be drawn
+void MovieScreen(PPCContext& ctx, uint8_t*) { ctx.r[27] = g_movie_screen; }
+
+PPC_FUNC(GUEST(Render_Thread)) {
+    t_drawing = true;
+    GUEST_ORIG(Render_Thread)(ctx, base);
+}
+
+// (timer): the frame time in f1, 0 while paused
+PPC_FUNC(GUEST(Timer_FrameTime)) {
+    GUEST_ORIG(Timer_FrameTime)(ctx, base);
+    if (t_drawing && ctx.f[1] > 0.0) ctx.f[1] = g_drawn_seconds;
+}
 
 // Animation
 
@@ -2249,6 +2288,37 @@ static void ShowBodyTurns(PPCContext& ctx, uint32_t entity) {
     CallGuest(ctx, SYM_Character_SetLook, {entity, 0, rotation});
 }
 
+// Pose fades
+
+// A scripted scene's animation fades in and out over an AI's other ones. The fade moved on the ticks, so the pose
+// blended in 30 fps steps, and so did the view through its eyes, as behind the intro's white fade in. It now moves
+// every frame.
+
+constexpr uint32_t kPlayerPoseFade = 0x608;   // CPlayer, AI ones: the fade
+constexpr uint32_t kPlayerPoseFades = 0x615;  // set when it has one
+constexpr uint32_t kPlayerAlive = 0x70;       // its vtable's living check
+
+static double g_pose_fade_speed = 1.0;  // the game's time scale
+
+PPC_EXTERN_FUNC(GUEST_ORIG(AIPlayer_FadePose));
+
+// (fade, entity, f1 time): a tick only moves it by its frame's share
+PPC_FUNC(GUEST(AIPlayer_FadePose)) {
+    if (g_ai_tick > 0.0) {
+        g_pose_fade_speed = ctx.f[1] / g_ai_tick;
+        ctx.f[1] = float(g_frame_seconds * g_pose_fade_speed);
+    }
+    GUEST_ORIG(AIPlayer_FadePose)(ctx, base);
+}
+
+// between ticks
+static void FadePose(PPCContext& ctx, uint32_t player) {
+    if (!R8(player + kPlayerPoseFades)) return;
+    if (!(CallGuest(ctx, R32(R32(player) + kPlayerAlive), {player}) & 0xFF)) return;
+    ctx.f[1] = float(g_frame_seconds * g_pose_fade_speed);
+    CallGuest(ctx, SYM_AIPlayer_FadePose, {R32(player + kPlayerPoseFade), R32(player + kPlayerEntity)});
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(AISystem_Update));
 
 PPC_FUNC(GUEST(AISystem_Update)) {
@@ -2319,6 +2389,7 @@ PPC_FUNC(GUEST(AIPlayer_Update)) {
     }
     auto gun = g_guns.find(gun_id);
     if (gun != g_guns.end()) gun->second.seen = g_frames;
+    FadePose(ctx, player);
     ShowBodyTurns(ctx, R32(player + kPlayerEntity));
     KeepMuzzleLight(ctx, player);
     if (Posed(player)) {

@@ -238,11 +238,15 @@ Player_SetLadder = 0x8225C540
 # CryAnimation, MORE: a model's animation step
 Animation_Step = 0x82461648
 
-# CrySystem, the frame clock: the millisecond clock, the timer's time source and its update
+# CrySystem, the frame clock: the millisecond clock, the timer's time source, its update and its frame time
 Clock_Get = 0x823C3338
 Clock_Ms = 0x823C4828
 Timer_Now = 0x823177E8
 Timer_Update = 0x823175F0
+Timer_FrameTime = 0x82317708
+
+# CrySystem: the render thread
+Render_Thread = 0x82314A18
 
 # CryPhysics: the physical world's step, (world, f1 frame time)
 PhysicalWorld_TimeStep = 0x825139C8
@@ -283,6 +287,9 @@ AISystem_Update = 0x822A79B0
 
 # CryGame: an AI character's per frame update, its players' vtable +0x20, (player)
 AIPlayer_Update = 0x8228FD98
+
+# CryGame: fades an AI character's scripted animation in or out, (fade, entity, f1 time)
+AIPlayer_FadePose = 0x82288320
 
 # CryGame: sets the angles a character is drawn at from its entity's, (player)
 Player_SetDrawAngles = 0x8223C5B0
@@ -395,8 +402,9 @@ ScriptTime_name = 0x8206E4B0  # "_time"
 SaveManager_pointer = 0x8293A79C
 UserManager_pointer = 0x8293A808
 
-# CrySystem, the frame clock: the timer
+# CrySystem, the frame clock: the timer; the movie system
 Timer = 0x828BBE50
+MovieSystem_pointer = 0x829122C4
 
 # what src/game/achievement_icons.cpp reads and calls by address
 PackManager_pointer = 0x829128B0
@@ -549,6 +557,15 @@ regs = ["f10"]
 at = 0x822250F8
 call = "WholeFrameMsF10"
 regs = ["f10"]
+
+[[hook]]  # the render thread is about to be started on the frame
+at = 0x8220D4F4
+call = "FrameHandedOver"
+
+[[hook]]  # r27 = the movie system's screen effects, just loaded to be drawn
+at = 0x82220868
+call = "MovieScreen"
+regs = ["r27"]
 
 [[hook]]  # f0 = the time a movie sequence plays at, r31 the playing sequence, f31 the frame time
 at = 0x82342DF0
