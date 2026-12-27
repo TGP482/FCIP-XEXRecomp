@@ -593,10 +593,10 @@ call = "GrassFadeShare"
 regs = ["f12", "f31"]
 after = true
 
-[[hook]]  # f13 = a weapon's fire_rate, the least seconds between its shots
+[[hook]]  # f13 = a weapon's fire_rate, the least seconds between its shots, r11 = the hands firing, r21 = it
 at = 0x82245FB4
 call = "FireGap"
-regs = ["f13"]
+regs = ["f13", "r11", "r21"]
 after = true
 
 [[hook]]  # a shot's time stored, f31 = now, r11 = the hands firing, r21 = their weapon
@@ -605,25 +605,25 @@ call = "FireTimeKept"
 regs = ["r11", "r21", "f31"]
 on_true = 0x82246034
 
-[[hook]]  # f12 = the radar's chosen marker's alpha, before it is cut to a whole number
-at = 0x821E4FE4
-call = "RadarBlink"
-regs = ["f12"]
+[[hook]]  # f1 = the frame time the radar's chosen marker blinks by
+at = 0x821E4FC8
+call = "BlinkTime"
+regs = ["f1"]
 
-[[hook]]  # f11 = the same for the compass'
-at = 0x82263564
-call = "CompassBlink"
-regs = ["f11"]
+[[hook]]  # the same for the compass'
+at = 0x82263548
+call = "BlinkTime"
+regs = ["f1"]
 
-[[hook]]  # f5 = the same for the HUD's low adrenaline bar
-at = 0x821893F8
-call = "AdrenalineBlink"
-regs = ["f5"]
+[[hook]]  # the same for the HUD's low adrenaline bar
+at = 0x821893D8
+call = "BlinkTime"
+regs = ["f1"]
 
-[[hook]]  # f5 = the same for its low breath bar
-at = 0x8218956C
-call = "BreathBlink"
-regs = ["f5"]
+[[hook]]  # the same for its low breath bar
+at = 0x8218954C
+call = "BlinkTime"
+regs = ["f1"]
 
 [[hook]]  # f31 = the share of its old position an entity another console controls keeps each update
 at = 0x82128E94
@@ -681,11 +681,11 @@ at = 0x82223354
 call = "ScriptVehicleSpeed"
 regs = ["f1"]
 
-[[hook]]  # an entity's script timer ran out, before its OnTimer
+[[hook]]  # r31 = an entity whose script timer ran out, before its OnTimer
 at = 0x8218DB60
 call = "ScriptTimerWaits"
 on_true = 0x8218DB7C
-regs = []
+regs = ["r31"]
 
 [[hook]]  # f10 = 4, what a player's twist to its aim's yaw is divided by
 at = 0x82149F50

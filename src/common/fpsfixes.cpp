@@ -22,12 +22,13 @@ constexpr bool kEditor = std::string_view(IMAGE_XEX) == "ige.xex";
 
 // The game's frame clock. Its time source rounds to whole milliseconds, so at high frame rates every frame time is
 // off by up to a millisecond; it now reads the same clock unrounded. The menus and the UI step in whole milliseconds,
-// truncating each frame's time, so the part each frame drops is carried to the next.
+// truncating each frame's time. They now get what the console's frames gave them, 1 to 2% short of real time.
 
 // the millisecond clock: base milliseconds, start ticks and ticks per second
 constexpr uint32_t kClockBaseMs = 0x0;
 constexpr uint32_t kClockStart = 0x10;
 constexpr uint32_t kClockFrequency = 0x18;
+constexpr uint32_t kTimerNow = 0x20;    // the timer's time, double seconds, paused or not
 constexpr uint32_t kTimerGame = 0x28;   // the timer's game time, double seconds, held while paused
 constexpr uint32_t kTimerFrame = 0x68;  // the timer's frame time, double seconds
 
@@ -37,6 +38,7 @@ static double g_frame_seconds = 0.0;  // the frame's share of it, which the AI's
 static uint64_t g_frames = 0;  // frames the timer has stepped, without paused ones
 static double g_ai_carry = 0.0;  // time toward the next AI and physics tick
 static double g_ai_tick = 0.0;  // this frame's AI and physics tick, the time since the last, 0 between ticks
+static double g_tick_time = 0.0;  // the timer's game time at the last tick, by the console's clock
 static uint64_t g_tick_frame = 0;  // the frame of the last AI tick and of the one before
 static uint64_t g_tick_frame_before = 0;
 static double g_ai_span = fcip::kConsoleFrame;  // the last AI tick's time, more than one console frame below 30 fps
@@ -56,13 +58,17 @@ static void WriteGuestDouble(uint32_t va, double value) {
 
 double fcip::FrameTime() { return GuestDouble(SYM_Timer + kTimerFrame); }
 
-// runs the guest call with the timer's frame time reading the time since the last tick
+// Runs the guest call with the timer reading the tick's own time and the time since the last. The frame's comes up to a
+// frame after its tick, so waits of whole console frames, as 0.1 s, often took one tick more.
 template <class Call>
 static void OnAiTick(Call call) {
     double frame = fcip::FrameTime();
+    double game = GuestDouble(SYM_Timer + kTimerGame);
     WriteGuestDouble(SYM_Timer + kTimerFrame, g_ai_tick);
+    WriteGuestDouble(SYM_Timer + kTimerGame, g_tick_time);
     call();
     WriteGuestDouble(SYM_Timer + kTimerFrame, frame);
+    WriteGuestDouble(SYM_Timer + kTimerGame, game);
 }
 
 // the console's clock, whole milliseconds in singles
@@ -72,6 +78,23 @@ static double ConsoleClock(double seconds) { return float(std::floor(seconds * 1
 static double ConsoleTick() {
     double now = g_game_seconds - g_ai_carry;
     return ConsoleClock(now) - ConsoleClock(now - g_ai_tick);
+}
+
+// the whole milliseconds the menus and the UI had seen by now, spread evenly over each console frame
+static double MenuMs(double now) {
+    static double at = now;
+    static double ms = 0.0;
+    at = std::min(at, now);  // the timer can start again from 0
+    while (at < now) {
+        double frame = std::floor(at / fcip::kConsoleFrame + 1e-6);
+        double start = frame * fcip::kConsoleFrame;
+        double end = start + fcip::kConsoleFrame;
+        float seen = float(ConsoleClock(end) - ConsoleClock(start)) * 1000.0f;
+        double until = std::min(end, now);
+        ms += std::trunc(seen) * (until - at) / fcip::kConsoleFrame;
+        at = until;
+    }
+    return ms;
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Timer_Update));
@@ -95,16 +118,16 @@ PPC_FUNC(GUEST(Timer_Update)) {
     g_game_seconds += played;
     g_frame_seconds = played;
     if (played > 0.0) g_frames++;
-    static double carry = 0.0;
-    double ms = fcip::FrameTime() * 1000.0 + carry;
-    double whole = std::floor(ms);
-    carry = ms - whole;
-    g_frame_ms = float(whole);
+    static double menu_ms = 0.0;
+    double ms = std::floor(MenuMs(GuestDouble(SYM_Timer + kTimerNow)));
+    g_frame_ms = float(ms - menu_ms);
+    menu_ms = ms;
     g_ai_carry += played;
     g_ai_tick = std::floor(g_ai_carry / fcip::kConsoleFrame) * fcip::kConsoleFrame;
     g_ai_carry -= g_ai_tick;
     if (g_ai_tick == 0.0) return;
     g_ai_span = g_ai_tick;
+    g_tick_time = ConsoleClock(game + played - g_ai_carry);
     g_tick_frame_before = g_tick_frame;
     g_tick_frame = g_frames;
 }
@@ -267,6 +290,7 @@ void RestoreEmitterCount(PPCContext&, uint8_t*) {
 // frame rates the dust was several times too thick. It now spawns them once per console frame of its age.
 
 constexpr uint32_t kParticleAge = 0x34;
+constexpr uint32_t kParticleLife = 0x38;
 constexpr int kChildDue = kEditor ? 12 : 5;
 constexpr int kChildAge = kEditor ? 13 : 6;
 constexpr int kChildOld = kEditor ? 27 : 23;
@@ -276,8 +300,10 @@ static double ConsoleFramesBegun(double seconds) { return std::ceil(seconds / fc
 // f0 = the period, kChildAge the particle's age, past kChildDue to spawn, kChildOld the particle an update ago
 void SpawnFromParticle(PPCContext& ctx, uint8_t*) {
     if (ctx.f[0] >= fcip::kConsoleFrame) return;
-    double before = GF(uint32_t(ctx.r[kChildOld]) + kParticleAge);
-    if (ConsoleFramesBegun(ctx.f[kChildAge]) == ConsoleFramesBegun(before)) ctx.f[kChildAge] = ctx.f[kChildDue];
+    uint32_t last = uint32_t(ctx.r[kChildOld]);
+    // its last update can come after its life, but not into another console frame
+    double age = std::min(ctx.f[kChildAge], double(GF(last + kParticleLife)));
+    if (ConsoleFramesBegun(age) == ConsoleFramesBegun(GF(last + kParticleAge))) ctx.f[kChildAge] = ctx.f[kChildDue];
 }
 
 // Particle paths
@@ -290,7 +316,6 @@ using Vector = std::array<float, 3>;
 
 constexpr uint32_t kParticlePosition = 0x4;
 constexpr uint32_t kParticleVelocity = 0x10;
-constexpr uint32_t kParticleLife = 0x38;
 constexpr uint32_t kParticleScale = 0x3C;
 constexpr uint32_t kParticleFirstSize = 0x44;
 // a particle's settings, named as in the game's particle libraries
@@ -551,7 +576,7 @@ void SwayTurn(PPCContext& ctx, uint8_t*) { ctx.f[0] = float(ctx.f[0] / ConsoleFr
 // Fire rate
 
 // A weapon fires on the first frame past its fire_rate, so at 30 fps 0.07 and 0.08 s guns both fired every 0.1 s; at
-// high frame rates they fired up to 40% faster. The gap is now rounded up to console frames. A shot can fall up to a
+// high frame rates they fired up to 40% faster. The gap is now the console's in whole frames. A shot can fall up to a
 // frame late, so the next one counts from when it was due and the pace holds at every frame rate.
 
 struct Hand {
@@ -562,11 +587,21 @@ constexpr Hand kHands[] = {{1, 28}, {2, 32}};
 
 static double g_fire_gap = 0.0;  // the firing weapon's, 0 for the AI's ticks and slow frames, which already round it
 
-// f13 = the least seconds since the last shot
+// The frames a gap takes by the console's clock. Its rounding decides whether 0.1 s takes 3 or 4, 3.6 on average.
+static int GapFrames(double since, float seconds) {
+    double start = ConsoleClock(since);
+    int frames = std::max(int(seconds / fcip::kConsoleFrame), 1);
+    while (float(ConsoleClock(since + frames * fcip::kConsoleFrame) - start) < seconds) frames++;
+    return frames;
+}
+
+// f13 = the least seconds since the last shot, r11 = the hands firing, r21 = their weapon
 void FireGap(PPCContext& ctx, uint8_t*) {
     g_fire_gap = 0.0;
     if (fcip::FrameTime() >= fcip::kConsoleFrame) return;
-    g_fire_gap = std::ceil(ctx.f[13] / fcip::kConsoleFrame - 0.01) * fcip::kConsoleFrame;
+    const Hand& hand = uint32_t(ctx.r[11]) & kHands[0].flag ? kHands[0] : kHands[1];
+    float last_shot = GF(uint32_t(ctx.r[21]) + hand.last_shot);
+    g_fire_gap = GapFrames(last_shot, float(ctx.f[13])) * fcip::kConsoleFrame;
     ctx.f[13] = g_fire_gap - 0.001;  // the shot times are rounded to singles
 }
 
@@ -641,34 +676,11 @@ void AimZoomStep(PPCContext& ctx, uint8_t*) {
 // Blinking HUD
 
 // The HUD's low adrenaline and breath bars and the chosen marker on the radar and compass blink by adding the frame
-// time's share to a whole number, which dropped the fraction. At high frame rates they slowed, and past 500 fps the
-// markers stopped. The fraction is now carried.
+// time's share to a whole number, which drops the fraction. At high frame rates they slowed, and past 500 fps the
+// markers stopped. They now add it on the 30 fps ticks.
 
-constexpr int kRadarAlpha = kEditor ? 12 : 11;
-
-static double CarryAlpha(double alpha, double& carry) {
-    double whole = std::floor(alpha + carry);
-    carry += alpha - whole;
-    return whole;
-}
-
-// the alpha just stepped, before it is cut to a whole number
-void RadarBlink(PPCContext& ctx, uint8_t*) {
-    static double carry = 0.0;
-    ctx.f[kRadarAlpha] = CarryAlpha(ctx.f[kRadarAlpha], carry);
-}
-void CompassBlink(PPCContext& ctx, uint8_t*) {
-    static double carry = 0.0;
-    ctx.f[11] = CarryAlpha(ctx.f[11], carry);
-}
-void AdrenalineBlink(PPCContext& ctx, uint8_t*) {
-    static double carry = 0.0;
-    ctx.f[5] = CarryAlpha(ctx.f[5], carry);
-}
-void BreathBlink(PPCContext& ctx, uint8_t*) {
-    static double carry = 0.0;
-    ctx.f[5] = CarryAlpha(ctx.f[5], carry);
-}
+// f1 = the frame time they blink by
+void BlinkTime(PPCContext& ctx, uint8_t*) { ctx.f[1] = float(ConsoleTick()); }
 
 // Other players' movement
 
@@ -1744,7 +1756,7 @@ void AiScriptUpdate(PPCContext& ctx, uint8_t*) {
 }
 
 // Scripts also read the frame time as _frametime and System:GetFrameTime. An AI character's now see the time since the
-// last tick in both, or its body heat faded too slowly once dead and it waited too long to flank.
+// last tick in both, or its body heat faded too slowly once dead and it waited too long to flank. _time is the tick's.
 
 static void SetScriptGlobal(PPCContext& ctx, uint32_t name, double seconds) {
     uint32_t lua = R32(R32(SYM_ScriptSystem_pointer));
@@ -1759,9 +1771,11 @@ static void SetScriptFrameTime(PPCContext& ctx, double seconds) {
 
 static void OnScriptTick(PPCContext& ctx, uint8_t* base, PPCFunc* script_call) {
     SetScriptFrameTime(ctx, g_ai_tick);
+    SetScriptGlobal(ctx, SYM_ScriptTime_name, g_tick_time);
     ctx.f[1] = g_ai_tick;
     OnAiTick([&] { script_call(ctx, base); });
     SetScriptFrameTime(ctx, fcip::FrameTime());
+    SetScriptGlobal(ctx, SYM_ScriptTime_name, GuestDouble(SYM_Timer + kTimerGame));
 }
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Entity_ScriptUpdate));
@@ -1830,9 +1844,16 @@ PPC_FUNC(GUEST(Entity_ScriptUpdateWith)) { UpdateScript(ctx, base, GUEST_ORIG(En
 // rates the player took far longer to drown. Timers now run on the 30 fps ticks.
 
 constexpr uint32_t kScriptOnTimer = 4;
+constexpr uint32_t kEntityTimerLength = 0x3FC;  // CEntity: its timer's length and start, whole milliseconds
+constexpr uint32_t kEntityTimerStart = 0x400;
 
-// an entity's timer just ran out; true leaves it for a later frame
-bool ScriptTimerWaits(PPCContext&, uint8_t*) { return g_ai_tick == 0.0; }
+// r31 = an entity whose timer just ran out by the frame's time; true leaves it for a later frame
+bool ScriptTimerWaits(PPCContext& ctx, uint8_t*) {
+    uint32_t entity = uint32_t(ctx.r[31]);
+    float start = float(int32_t(R32(entity + kEntityTimerStart)));
+    float length = float(int32_t(R32(entity + kEntityTimerLength)));
+    return g_ai_tick == 0.0 || float(double(float(g_tick_time)) * 1000.0 - start) < length;
+}
 
 // (entity, event, script object)
 PPC_FUNC(GUEST(Entity_CallScript)) {
@@ -1856,10 +1877,9 @@ PPC_FUNC(GUEST(Entity_CallScriptWith)) {
         return GUEST_ORIG(Entity_CallScriptWith)(ctx, base);
     }
     if (g_ai_tick == 0.0) return;
-    double now = GuestDouble(SYM_Timer + kTimerGame);
-    SetScriptGlobal(ctx, SYM_ScriptTime_name, ConsoleClock(now - g_ai_carry));
+    SetScriptGlobal(ctx, SYM_ScriptTime_name, g_tick_time);
     GUEST_ORIG(Entity_CallScriptWith)(ctx, base);
-    SetScriptGlobal(ctx, SYM_ScriptTime_name, now);
+    SetScriptGlobal(ctx, SYM_ScriptTime_name, GuestDouble(SYM_Timer + kTimerGame));
 }
 
 // Rain on the gun
