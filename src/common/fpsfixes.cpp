@@ -1391,12 +1391,23 @@ static void ForLooseBodies(uint32_t world, Visit visit) {
     });
 }
 
+// A thrown object's size is set from its model every frame, which also turns it back to the last tick's rotation. That
+// counted as the game moving it, so it crawled or hung in the air. Only its position tells now.
+static bool AsShown(uint32_t entity, const LooseState& now, const LooseState& shown) {
+    if (!IsParticle(entity)) return now.body == shown.body && now.points == shown.points;
+    if (now.body.size() != shown.body.size()) return false;
+    for (int i = 0; i < 3; i++) {
+        if (std::abs(now.body[0].position[i] - shown.body[0].position[i]) >= kSamePosition) return false;
+    }
+    return true;
+}
+
 // the last tick's state back where it is still as shown
 static void RestoreLooseBodies(uint32_t world) {
     ForLooseBodies(world, [](uint32_t entity, LooseBody& loose) {
         LooseState now = ReadLoose(entity);
         if (IsParticle(entity) && now.hits == loose.shown.hits) WriteHits(entity, loose.after.hits);
-        if (now.body != loose.shown.body || now.points != loose.shown.points) return;
+        if (!AsShown(entity, now, loose.shown)) return;
         for (size_t i = 0; i < now.body.size(); i++) WriteBodyPose(entity, i, loose.after.body[i]);
         auto point = loose.after.points.begin();
         ForPoints(entity, [&point](uint32_t at) { WriteFloats(at, *point++); });
