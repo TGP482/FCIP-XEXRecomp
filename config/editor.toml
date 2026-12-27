@@ -177,6 +177,9 @@ RigidEntity_StartStep = 0x82450920
 # CryGame: a boat's water, before each of its physics steps, (vehicle, f1 step)
 Boat_WaterStep = 0x8217E088
 
+# CryGame: the player's paraglider steers and dives, once a frame, (vehicle, controls)
+Paraglider_Drive = 0x82180980
+
 # CryGame: a vehicle's engine revs and gear for its sound, once a frame, (vehicle)
 Vehicle_EngineRevs = 0x82181F48
 

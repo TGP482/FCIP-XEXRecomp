@@ -1802,6 +1802,35 @@ PPC_FUNC(GUEST(Gunship_Fly)) {
     WriteBodyPose(physics, 0, body.shown[0]);
 }
 
+// Paraglider
+
+// The paraglider steers by impulses toward the turn it wants, sized by the turn it has. At high frame rates more,
+// smaller ones took it there slower. They now come on the 30 fps ticks its body steps on, from where it truly is.
+
+// a rotation as the angles in degrees its entity gets
+static std::array<float, 3> RotationAngles(const float (&rotation)[4]) {
+    constexpr float kDegrees = 57.29578f;
+    auto [x, y, z, w] = rotation;
+    return {std::atan2(2.0f * (y * z + w * x), 1.0f - 2.0f * (x * x + y * y)) * kDegrees,
+            std::asin(std::clamp(2.0f * (w * y - x * z), -1.0f, 1.0f)) * kDegrees,
+            std::atan2(2.0f * (x * y + w * z), 1.0f - 2.0f * (y * y + z * z)) * kDegrees};
+}
+
+PPC_EXTERN_FUNC(GUEST_ORIG(Paraglider_Drive));
+
+// (vehicle, controls)
+PPC_FUNC(GUEST(Paraglider_Drive)) {
+    if (g_ai_tick == 0.0) return;
+    uint32_t entity = R32(uint32_t(ctx.r[3]) + kVehicleEntity);
+    std::array<float, 3> shown = ReadFloats<3>(entity + kEntityAngles);
+    auto found = g_ticked.find(R32(entity + kEntityPhysics));
+    if (found != g_ticked.end() && !found->second.blended.empty() && found->second.blended[0]) {
+        WriteFloats(entity + kEntityAngles, RotationAngles(found->second.after.body[0].rotation));
+    }
+    OnAiTick([&] { GUEST_ORIG(Paraglider_Drive)(ctx, base); });
+    WriteFloats(entity + kEntityAngles, shown);
+}
+
 // Turning characters
 
 // The angles a character is drawn at are only set on the ticks, so it turned in 30 fps steps. They now show blended
