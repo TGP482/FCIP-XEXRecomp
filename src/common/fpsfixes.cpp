@@ -1520,12 +1520,16 @@ static bool AiCharacterEntity(uint32_t entity) {
     return container && R32(R32(container) + kPlayerUpdate) == SYM_AIPlayer_Update;
 }
 
-// A damaging cable's OnUpdate spawns its sparks every call, so it runs on the ticks too.
+// A damaging cable's OnUpdate spawns its sparks every call and a branch trap's looks for whom its swing hits, so they
+// run on the ticks too.
 constexpr uint32_t kEntityClass = 0xB0;
-constexpr uint16_t kDamagingAnimation = 215;  // its id in the game's ClassRegistry.lua
+// ids in the game's ClassRegistry.lua
+constexpr uint16_t kSwinging = 6;
+constexpr uint16_t kDamagingAnimation = 215;
 
 static bool TickedScript(uint32_t entity) {
-    return R16(entity + kEntityClass) == kDamagingAnimation || AiCharacterEntity(entity);
+    uint16_t id = R16(entity + kEntityClass);
+    return id == kSwinging || id == kDamagingAnimation || AiCharacterEntity(entity);
 }
 
 // r7 = whether entity scripts update, r31 the entity: a ticked OnUpdate waits for a tick
