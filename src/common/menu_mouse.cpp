@@ -19,6 +19,7 @@
 #include "common/input.h"
 #include "common/keys.h"
 #include "common/menu.h"
+#include "common/widgets.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 
@@ -69,6 +70,7 @@ constexpr uint32_t kKeyB = 0x30u;
 constexpr uint32_t kKeyUp = 0x26u;
 constexpr uint32_t kKeyDown = 0x28u;
 constexpr uint32_t kCrcStart = 0x2BBA8C9Au;  // B_Start, PRESS START on the title
+constexpr uint32_t kCrcTutorial = 0x2BEBC557u;  // t_instruction, a tutorial popup's text
 
 constexpr uint32_t kImageLow = 0x82000000u;
 constexpr uint32_t kImageHigh = 0x82A00000u;
@@ -322,6 +324,18 @@ void Pointer(Guest& guest, uint32_t page, const Input& in) {
 
 bool OnStart(uint32_t page) { return page && Read32(Read32(page + kPageFocus) + kWidgetName) == kCrcStart; }
 
+// the fire key is A on a tutorial popup. It counts on release, or closing the popup would fire a shot, and only when
+// pressed on the popup, as one often opens mid fight
+void FireCloses(Guest& guest, uint32_t page, bool tutorial) {
+    static bool was_held = false;
+    static bool on_popup = false;
+    bool held = fcip::keys::Held(fcip::keys::kFire);
+    if (held && !was_held) on_popup = tutorial && fcip::InMenu();
+    bool released = was_held && !held;
+    was_held = held;
+    if (released && on_popup && tutorial) Press(guest, page, kKeyA);
+}
+
 void Update(Guest& guest, uint32_t page) {
     Input in = TakeInput();
     // Steam turns the pad into cursor motion and clicks, the pad already drives the menu
@@ -401,6 +415,8 @@ PPC_FUNC(GUEST(MenuManager_UpdateInput)) {
     if (fcip::g_menu_tick) fcip::g_menu_tick(ctx, mgr);
     Guest guest(ctx);
     uint32_t page = InputPage(guest, mgr);
-    fcip::NoteMenu(page != 0, OnStart(page));
-    Update(guest, page);
+    bool tutorial = fcip::ui::FindWidget(page, kCrcTutorial) != 0;
+    fcip::NoteMenu(page != 0, OnStart(page), tutorial);
+    FireCloses(guest, page, tutorial);
+    Update(guest, tutorial ? 0 : page);
 }

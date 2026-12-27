@@ -485,7 +485,9 @@ float4 gi_trace(float4 pos : SV_Position) : SV_Target {
     if (pixel > opt.x * 0.25) return float4(0, 0, 0, 1);
     float3 n = Normal(full, c);
     if (dot(n, c) > 0) n = -n;
-    float3 t = normalize(cross(n, abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    // aimed off the world's axes: off the camera's, the light slid over the floor as it turned
+    float3 side = abs(dot(n, terrain[0].xyz)) < 0.9 ? terrain[0].xyz : height.xyz;
+    float3 t = normalize(cross(n, side));
     float3 b = cross(n, t);
     int2 cell = int2(pos.xy) & 3;
     float turn = kDither[cell.y * 4 + cell.x] * (6.2831853 / 16);

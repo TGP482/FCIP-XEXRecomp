@@ -69,6 +69,7 @@ struct FogIndoors {
 struct FogView {
     float sun[16] = {};     // into the far sun map's clip space, column j from sun[j * 4]
     float height[4] = {};   // to the height over the sea
+    float world_x[4] = {};  // to the world's x
     float sun_colour[4] = {};
     float terrain[8] = {};  // into the terrain shade's texels, x then y
     bool shadowed = false;  // without a sun map the sun lights none of it

@@ -4338,7 +4338,9 @@ void D3D12Backend::Illumination(const State& s, const OcclusionArgs& a) {
     Resolved* sun = view.shadowed ? SunMap(fcip::SunMapsDrawn().far_base) : nullptr;
     c[31] = sun ? 1.0f : 0.0f;
     std::copy(std::begin(view.sun), std::end(view.sun), c + 32);
+    std::copy(std::begin(view.height), std::end(view.height), c + 48);
     std::copy(std::begin(view.sun_colour), std::end(view.sun_colour), c + 52);
+    std::copy(std::begin(view.world_x), std::end(view.world_x), c + 56);
     D3D12_GPU_VIRTUAL_ADDRESS scene = gi_.top->GetGPUVirtualAddress();
     AoPass trace{.entry = "gi_trace", .out = kGiFormat, .rtv = Rtv(kGiRtv), .scene = scene, .gi = true,
                  .colour = colour, .colour_format = rt->fmt, .sun = sun, .half = true};

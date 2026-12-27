@@ -283,7 +283,10 @@ void FogMatrices(gpu::FogView& v, bool fog_map) {
     if (!ViewToWorld(world)) return;
     uint32_t dev = R32(SYM_Device_pointer);
     float sea = GF(dev + kDevVsConstants + kVsWaterLevel * 16);
-    for (uint32_t r = 0; r < 4; r++) v.height[r] = world[r * 4 + 2];
+    for (uint32_t r = 0; r < 4; r++) {
+        v.world_x[r] = world[r * 4];
+        v.height[r] = world[r * 4 + 2];
+    }
     v.height[3] -= sea;
     bool clip = fog_map ? fcip::FogClip(sun) : fcip::SunClip(sun);
     if (!clip) return;

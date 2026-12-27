@@ -108,6 +108,7 @@ std::atomic<bool> g_pad_aim{false};  // the pad's own right stick click
 std::atomic<int64_t> g_start_until{0};  // steady clock ns START stays held to
 std::atomic<uint64_t> g_menu_ms{0};  // the last frame the menus took input
 std::atomic<bool> g_title{false};
+std::atomic<bool> g_tutorial{false};
 std::atomic<bool> g_scene_hid_hud{false};  // a mission script's HideHud, until its ShowHud
 
 uint64_t NowMs() {
@@ -459,9 +460,10 @@ bool MouseLookActive() {
     return stamp && NowMs() - stamp <= kGameplayTimeoutMs;
 }
 
-void NoteMenu(bool menu, bool title) {
+void NoteMenu(bool menu, bool title, bool tutorial) {
     g_menu_ms = menu ? NowMs() : 0;
     g_title = title;
+    g_tutorial = tutorial;
 }
 
 // play keeps its keys through the moment a menu shows over it, and from when the menus stop updating
@@ -522,13 +524,21 @@ void GameRumble(int port, uint16_t& left, uint16_t& right) {
     right = uint16_t(std::min<uint32_t>(right * strength / 100, 0xFFFF));
 }
 
-// the cursor the client area shows: none while the mouse looks or a pad is in use; false while the panel keeps its own
+// a pad is in use, or no menu takes the mouse, as on loading screens and tutorial popups
+static bool CursorHidden() {
+    // the panel and the editor want the mouse whatever the pad did
+    if (MenuOpen() || g_editor_ui) return false;
+    if (K::PadActive()) return true;
+    bool focused = GetForegroundWindow() == static_cast<HWND>(app::Window());
+    return focused && (!InMenu() || g_tutorial);
+}
+
+// the cursor the client area shows: none while the mouse looks or it is hidden; false while the panel keeps its own
 static bool WantedCursor(bool locked, HCURSOR& cursor) {
     cursor = nullptr;
     if (locked) return true;
     if (MenuOpen()) return false;
-    // the editor's panels want the mouse whatever the pad did
-    if (!g_editor_ui && K::PadActive()) return true;
+    if (CursorHidden()) return true;
     cursor = static_cast<HCURSOR>(MenuCursor());
     // the window class has none, so once play hid it nothing else brings the arrow back
     if (!cursor) cursor = LoadCursor(nullptr, IDC_ARROW);
@@ -546,7 +556,7 @@ static bool PointerInClient(HWND hwnd) {
 bool CursorMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
     static bool locked = false;
     static bool polling = false;
-    static bool pad = false;
+    static bool hidden = false;
     HWND window = static_cast<HWND>(hwnd);
     if (!polling) polling = SetTimer(window, kCursorTimer, kCursorPollMs, nullptr) != 0;
     bool tick = msg == WM_TIMER && wp == kCursorTimer;
@@ -567,9 +577,9 @@ bool CursorMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t
     }
     HCURSOR cursor;
     if (tick) {
-        bool active = K::PadActive();
-        bool swapped = active != pad;
-        pad = active;
+        bool hide = CursorHidden();
+        bool swapped = hide != hidden;
+        hidden = hide;
         if ((flipped || swapped) && PointerInClient(window) && WantedCursor(locked, cursor)) SetCursor(cursor);
         *result = 0;
         return true;
