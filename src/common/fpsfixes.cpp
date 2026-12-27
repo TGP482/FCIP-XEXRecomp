@@ -280,6 +280,163 @@ void SpawnFromParticle(PPCContext& ctx, uint8_t*) {
     if (ConsoleFramesBegun(ctx.f[kChildAge]) == ConsoleFramesBegun(before)) ctx.f[kChildAge] = ctx.f[kChildDue];
 }
 
+// Particle paths
+
+// A particle's speed and growth hold for a whole 30 fps frame and it looks for what it hits once in each. At high frame
+// rates it fell up to 0.3 m/s faster, bullet cases bounced lower and explosion sparks stayed far smaller. All of it now
+// goes by the console frames of its life.
+
+using Vector = std::array<float, 3>;
+
+constexpr uint32_t kParticlePosition = 0x4;
+constexpr uint32_t kParticleVelocity = 0x10;
+constexpr uint32_t kParticleLife = 0x38;
+constexpr uint32_t kParticleScale = 0x3C;
+constexpr uint32_t kParticleFirstSize = 0x44;
+// a particle's settings, named as in the game's particle libraries
+constexpr uint32_t kParamsSpeedFadeOut = 0x3C;
+constexpr uint32_t kParamsSpeedAccel = 0x40;
+constexpr uint32_t kParamsSizeSpeed = 0x6C;
+constexpr uint32_t kParamsSizeFadeIn = 0x70;
+constexpr uint32_t kParamsTurbulenceSize = 0xB4;
+constexpr uint32_t kParamsTurbulenceSpeed = 0xB8;
+constexpr uint32_t kParamsGravity = 0xEC;
+constexpr uint32_t kParamsFlags = 0x94;
+constexpr uint32_t kHitFlags = 0x600;  // what it hits: 0x200 the terrain, 0x400 anything, by a ray along its way
+constexpr uint32_t kHitAnything = 0x400;
+constexpr float kLeastPushedSpeed = 0.00316f;  // SpeedAccel leaves slower ones alone
+
+constexpr int kPathParams = kEditor ? 24 : 20;
+constexpr int kPathParticle = kEditor ? 26 : 22;
+constexpr int kPathLast = kEditor ? 27 : 23;
+constexpr int kPathFrame = kEditor ? 30 : 29;
+
+struct ParticlePath {
+    uint32_t params;
+    uint32_t particle;
+    uint32_t last;  // itself an update ago
+    double age = GF(particle + kParticleAge);
+    double last_age = GF(last + kParticleAge);
+    double begun = std::floor(age / fcip::kConsoleFrame);  // console frames of its life
+    double last_begun = std::floor(last_age / fcip::kConsoleFrame);
+    float scale = GF(last + kParticleScale);
+    bool new_frame = begun > last_begun;
+    bool slow = age - last_age >= fcip::kConsoleFrame;  // 30 fps or below, left as it is
+
+    double Into() const { return age - begun * fcip::kConsoleFrame; }
+};
+
+static ParticlePath ReadPath(PPCContext& ctx) {
+    return {uint32_t(ctx.r[kPathParams]), uint32_t(ctx.r[kPathParticle]), uint32_t(ctx.r[kPathLast])};
+}
+
+static Vector ReadVector(uint32_t va) { return {GF(va), GF(va + 4), GF(va + 8)}; }
+
+static void WriteVector(uint32_t va, const Vector& vector) {
+    for (uint32_t i = 0; i < 3; i++) WF(va + i * 4, vector[i]);
+}
+
+static Vector Plus(const Vector& a, const Vector& b, double times) {
+    Vector sum;
+    for (int i = 0; i < 3; i++) sum[i] = float(a[i] + b[i] * times);
+    return sum;
+}
+
+static Vector TurbulenceSpeed(const ParticlePath& path, double age) {
+    float speed = GF(path.params + kParamsTurbulenceSize) * path.scale;
+    if (speed == 0.0f) return {};
+    double angle = GF(path.params + kParamsTurbulenceSpeed) * age;
+    return {float(speed * std::cos(angle)), float(speed * std::sin(angle)), 0.0f};
+}
+
+// how fast it moves in the console frame that ends at that age
+static Vector MovingSpeed(const ParticlePath& path, const Vector& speed, double age) {
+    double fade = GF(path.params + kParamsSpeedFadeOut);
+    double left = std::max(GF(path.last + kParticleLife) - age, 0.0);
+    double kept = fade != 0.0 && left < fade ? left / fade * path.scale : 1.0;
+    return Plus(TurbulenceSpeed(path, age), speed, kept);
+}
+
+// its speed for the next console frame
+static Vector PushedSpeed(const ParticlePath& path, Vector speed) {
+    double push = path.scale * fcip::kConsoleFrame;
+    speed = Plus(speed, ReadVector(path.params + kParamsGravity), push);
+    float length = std::sqrt(speed[0] * speed[0] + speed[1] * speed[1] + speed[2] * speed[2]);
+    if (length <= kLeastPushedSpeed) return speed;
+    return Plus(speed, speed, GF(path.params + kParamsSpeedAccel) * push / length);
+}
+
+// a particle just moved: only up to the end of its console frame yet
+void ParticleMoved(PPCContext& ctx, uint8_t*) {
+    ParticlePath path = ReadPath(ctx);
+    if (path.slow) return;
+    Vector position = ReadVector(path.last + kParticlePosition);
+    Vector speed = ReadVector(path.last + kParticleVelocity);
+    double frame_end = (path.last_begun + 1.0) * fcip::kConsoleFrame;
+    double moved = std::min(path.age, frame_end) - path.last_age;
+    position = Plus(position, MovingSpeed(path, speed, frame_end), moved);
+    // the game adds this next
+    position = Plus(position, TurbulenceSpeed(path, path.age), path.last_age - path.age);
+    WriteVector(path.particle + kParticlePosition, position);
+    WriteVector(path.particle + kParticleVelocity, path.new_frame ? PushedSpeed(path, speed) : speed);
+}
+
+static double g_particle_frame = 0.0;
+
+// kPathFrame = how many seconds ahead it looks for what it hits, a console frame at the end of one. True for no look
+bool ParticleLooks(PPCContext& ctx, uint8_t*) {
+    ParticlePath path = ReadPath(ctx);
+    if (path.slow) return false;
+    if (!path.new_frame) return (R32(path.params + kParamsFlags) & kHitFlags) == kHitAnything;
+    g_particle_frame = std::exchange(ctx.f[kPathFrame], fcip::kConsoleFrame);
+    return false;
+}
+
+// after it looked: the rest of its move, or until its console frame ends still the speed it hit the terrain with
+void ParticleLooked(PPCContext& ctx, uint8_t*) {
+    ParticlePath path = ReadPath(ctx);
+    if (path.slow) return;
+    if (!path.new_frame) {
+        WriteVector(path.particle + kParticleVelocity, ReadVector(path.last + kParticleVelocity));
+        return;
+    }
+    ctx.f[kPathFrame] = g_particle_frame;
+    Vector position = ReadVector(path.particle + kParticlePosition);
+    Vector speed = ReadVector(path.particle + kParticleVelocity);
+    Vector moving = MovingSpeed(path, speed, (path.begun + 1.0) * fcip::kConsoleFrame);
+    WriteVector(path.particle + kParticlePosition, Plus(position, moving, path.Into()));
+}
+
+// the size at the start of a console frame but the first, from the size some seconds into it. One that grows by over 1
+// a frame was past 1 by then.
+static double SizeAtStart(double size, double rate, double into) {
+    double growth = rate * into;
+    if (rate * fcip::kConsoleFrame <= 1.0 && size - growth <= 1.0) return size - growth;
+    return (size + std::sqrt(std::max(size * size - 4.0 * growth, 0.0))) / 2.0;
+}
+
+// f13 = a particle's growth this frame, f0 its size, which past 1 slows it
+void ParticleGrown(PPCContext& ctx, uint8_t*) {
+    ParticlePath path = ReadPath(ctx);
+    if (path.slow) return;
+    double rate = GF(path.params + kParamsSizeSpeed) * path.scale;
+    double first = GF(path.last + kParticleFirstSize);
+    double fade_in = GF(path.params + kParamsSizeFadeIn);
+    // one that ends with a console frame is over by it, as those run a little over 1 / 30 s
+    auto fading = [&](double age) { return age < fade_in - 0.0005; };
+    auto faded = [&](double age) { return first * age / fade_in; };
+    auto grown = [&](double size, double seconds) { return size + rate * seconds / std::max(size, 1.0); };
+
+    double start = first;
+    double last_begun = path.last_begun * fcip::kConsoleFrame;
+    if (last_begun > 0.0) {
+        start = fading(last_begun) ? faded(last_begun) : SizeAtStart(ctx.f[0], rate, path.last_age - last_begun);
+    }
+    double begun = path.begun * fcip::kConsoleFrame;
+    if (path.new_frame) start = fading(begun) ? faded(begun) : grown(start, fcip::kConsoleFrame);
+    ctx.f[13] = float(grown(start, path.Into()) - ctx.f[0]);
+}
+
 // AI path arrival
 
 // An AI following a path also arrives once it starts moving away from its point within two frames of travel, a

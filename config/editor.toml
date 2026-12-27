@@ -446,6 +446,27 @@ at = 0x82400D80
 call = "SpawnFromParticle"
 regs = ["f0", "f12", "f13", "r27"]
 
+[[hook]]  # r24 = a particle's settings, r26 the particle just moved, r27 itself an update ago
+at = 0x82400458
+call = "ParticleMoved"
+regs = ["r24", "r26", "r27"]
+
+[[hook]]  # the same, f13 = its growth this frame, f0 its size
+at = 0x8240064C
+call = "ParticleGrown"
+regs = ["r24", "r26", "r27", "f0", "f13"]
+
+[[hook]]  # the same, before it looks for what it hits, f30 = the seconds it looks ahead
+at = 0x824006D8
+call = "ParticleLooks"
+on_true = 0x82400B98
+regs = ["r24", "r26", "r27", "f30"]
+
+[[hook]]  # the same, after it
+at = 0x82400C7C
+call = "ParticleLooked"
+regs = ["r24", "r26", "r27", "f30"]
+
 [[hook]]  # f1 = the frame time in the path point arrival test
 at = 0x822ECDFC
 call = "ArrivalFrameTime"
