@@ -45,6 +45,7 @@ struct Settings {
     bool loading_shaders = true;   // level loading screens hold until the shaders are compiled, else async
     gyro::Settings gyro;           // the controller's gyro turns the view, beside the right stick
     bool invincible = false;
+    bool infinite_ammo = false;
     bool noclip = false;  // the noclip key flies the player
     std::string profile;  // the current profile's name, empty until the first one is made
 };

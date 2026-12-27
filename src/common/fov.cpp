@@ -3,10 +3,12 @@
 // weapon and arms get their own projection from the camera's second angle, scaled the same way by the viewmodel
 // setting. Cutscenes keep their own angles.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
 #include "common/aspect.h"
+#include "common/fov.h"
 #include "common/input.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
@@ -34,7 +36,9 @@ constexpr double kWide = 16.0 / 9.0;
 // COcean::Update sizes its projected grid from the stock m_fov, which spans about 1.2x the true view in tan space;
 // the choppy grid edge needs that margin
 constexpr double kOceanMargin = 1.25;
+constexpr double kBlendSeconds = 0.5;
 
+std::atomic<float> g_cutscene{0.0f};  // 0 in play, 1 in a cutscene, between the two while the view eases
 thread_local bool g_light_cameras = false;  // the shadow map loop's light cameras keep their own cone
 thread_local double g_real_aspect = 0.0;    // while the camera update runs with a patched one
 
@@ -46,10 +50,15 @@ void WF(uint32_t addr, float value) {
 
 bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
 
-// the game's angle with the user's angle in degrees applied; false in cutscenes
+// from the user's angle to the cutscene's own
+double Eased(double user, double own) {
+    double t = g_cutscene;
+    return std::lerp(user, own, t * t * (3.0 - 2.0 * t));
+}
+
+// the game's angle with the user's angle in degrees applied; false once a cutscene has its own
 bool UserFov(double fov, double setting, double& out) {
-    uint32_t player = fcip::LocalPlayer();
-    if (GuestOk(player) && R8(player + kPlayerCutscene)) return false;
+    if (g_cutscene == 1.0f) return false;
     if (!(fov > 0.0 && fov < 3.14)) return false;
     double user = setting * (3.14159265358979 / 180.0);
     out = 2.0 * std::atan(std::tan(fov * 0.5) * std::tan(user * 0.5));
@@ -83,6 +92,16 @@ bool ViewFov(double fov, double& out) {
 
 }  // namespace
 
+void fcip::StepCutsceneFov(double seconds) {
+    static uint32_t last_player = 0;
+    uint32_t player = LocalPlayer();
+    bool cutscene = GuestOk(player) && R8(player + kPlayerCutscene);
+    // a new player starts in place, a level can open on a cutscene
+    double step = player == last_player ? seconds / kBlendSeconds : 1.0;
+    last_player = player;
+    g_cutscene = float(std::clamp(g_cutscene + (cutscene ? step : -step), 0.0, 1.0));
+}
+
 PPC_EXTERN_FUNC(GUEST_ORIG(CCamera_Update));
 PPC_EXTERN_FUNC(GUEST_ORIG(PerspectiveFov));
 PPC_EXTERN_FUNC(GUEST_ORIG(COcean_Update));
@@ -108,7 +127,9 @@ PPC_FUNC(GUEST(CCamera_Update)) {
         GUEST_ORIG(CCamera_Update)(ctx, base);
         return;
     }
-    if (!user) h = 2.0 * std::atan(std::tan(fov * 0.5 / kWide) * kWide);
+    double own_aspect = aspect / wide;
+    double own = 2.0 * std::atan(std::tan(fov * 0.5 / own_aspect) * own_aspect);
+    h = user ? Eased(h, own) : own;
     h = 2.0 * std::atan(std::tan(h * 0.5) * wide);
     double v = 2.0 * std::atan(std::tan(h * 0.5) / aspect);
     float viewmodel = GF(cam + kCameraViewmodelFov);
@@ -116,7 +137,7 @@ PPC_FUNC(GUEST(CCamera_Update)) {
     bool user_vm = user && UserFov(viewmodel, fcip::Get().viewmodel_fov, vm);
     WF(cam + kCameraFov, float(h));
     WF(cam + kCameraAspect, float(h / v));
-    if (user_vm) WF(cam + kCameraViewmodelFov, float(vm));
+    if (user_vm) WF(cam + kCameraViewmodelFov, float(Eased(vm, viewmodel)));
     g_real_aspect = aspect;
     GUEST_ORIG(CCamera_Update)(ctx, base);
     g_real_aspect = 0.0;
@@ -136,7 +157,8 @@ PPC_FUNC(GUEST(COcean_Update)) {
     double h = 0.0;
     double wide = std::max(1.0, fcip::DisplayAspect() / kWide);
     double fov = ctx.f[3];
-    if (ViewFov(fov, h)) ctx.f[3] = 2.0 * std::atan(std::tan(h * 0.5) * kOceanMargin * wide);
-    else if (fov > 0.0 && fov < 3.14) ctx.f[3] = 2.0 * std::atan(std::tan(fov * 0.5) * wide);
+    double own = 2.0 * std::atan(std::tan(fov * 0.5) * wide);
+    if (ViewFov(fov, h)) ctx.f[3] = Eased(2.0 * std::atan(std::tan(h * 0.5) * kOceanMargin * wide), own);
+    else if (fov > 0.0 && fov < 3.14) ctx.f[3] = own;
     GUEST_ORIG(COcean_Update)(ctx, base);
 }

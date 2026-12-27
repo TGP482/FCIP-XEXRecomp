@@ -212,6 +212,7 @@ Entity_EnablePhysics = 0x820B7E90
 Game_Command = 0x820EA4F8
 Game_Update = 0x8220D008
 LoadingScreen_Wait = 0x82156AB0
+Player_SetClip = 0x822455E8  # (player, hand, rounds) the weapon in hand's
 Player_SetProperty = 0x8210A788
 SaveManager_NewStory = 0x8222AE98
 
@@ -771,6 +772,18 @@ at = 0x82283D88
 call = "FireTimeKept"
 regs = ["r11", "r21", "f31"]
 on_true = 0x82283DAC
+
+[[hook]]  # r31 = a character throwing a grenade, r29 = how many he has, about to drop by one
+at = 0x82263EC4
+call = "GrenadeKept"
+regs = ["r31"]
+on_true = 0x82263EC8
+
+[[hook]]  # the same for the other thrown weapons
+at = 0x8226422C
+call = "GrenadeKept"
+regs = ["r31"]
+on_true = 0x82264230
 
 [[hook]]  # f1 = the frame time the radar's chosen marker blinks by
 at = 0x821F46C4

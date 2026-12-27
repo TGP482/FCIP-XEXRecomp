@@ -138,7 +138,8 @@ enum RowId {
     kAimSensitivityX, kAimSensitivityY, kInvertX, kInvertY, kHoldAim, kHoldSprint, kSkipIntros, kFov, kViewmodelFov,
     kFpsCounter, kHdrOutput, kShadowResolution, kShadowFilter,
     kBlur, kDrawDistance,
-    kInvincible, kNoclip, kTextureReplacement, kTextureDumping, kDumpFormat, kGyroAiming, kGyroSensitivity, kGyroAxis,
+    kInvincible, kInfiniteAmmo, kNoclip, kTextureReplacement, kTextureDumping, kDumpFormat, kGyroAiming,
+    kGyroSensitivity, kGyroAxis,
     kGyroButton, kGyroButtonMode, kGyroCalibrate, kColourBlind, kAntiAliasing, kFrameGeneration, kSmaa, kAmbientOcclusion,
     kAudioOutput, kGlobalIllumination, kVolumetricFog, kOceanReflection, kVolumetricClouds,
     kCaustics, kPadInvertX,
@@ -254,6 +255,8 @@ const std::vector<Row>& DebugRows() {
         std::vector<Row> out = {
             {Kind::Heading, -1, "CHEATS", nullptr},
             {Kind::Value, kInvincible, "INVINCIBILITY", "Makes the player take no damage"},
+            {Kind::Value, kInfiniteAmmo, "INFINITE AMMO",
+             "Keeps guns full without reloading and grenades from running out"},
             {Kind::Value, kNoclip, "NOCLIP",
              "Lets the noclip key fly the player through walls, jump and crouch rise and sink"},
             {Kind::Bind, keys::kNoclip, keys::Label(keys::kNoclip), "Accept rebinds the key, Delete unbinds it"},
@@ -264,7 +267,7 @@ const std::vector<Row>& DebugRows() {
             if (i == int(std::size(kLevels))) out.push_back({Kind::Heading, -1, "CUSTOM LEVELS", nullptr});
             out.push_back({Kind::Level, i, levels[size_t(i)].label.c_str(), nullptr});
         }
-        out.push_back({Kind::Defaults, -1, "RESTORE DEFAULTS", "Turns invincibility and noclip off"});
+        out.push_back({Kind::Defaults, -1, "RESTORE DEFAULTS", "Turns invincibility, infinite ammo and noclip off"});
         return out;
     }();
     return list;
@@ -398,6 +401,7 @@ bool* ToggleFlag(int id) {
         case kGyroAiming: return &g.gyro.enabled;
         case kBlur: return &g.blur;
         case kInvincible: return &g.invincible;
+        case kInfiniteAmmo: return &g.infinite_ammo;
         case kNoclip: return &g.noclip;
         default: return nullptr;
     }
@@ -832,6 +836,7 @@ void RestoreSettings() {
     CopyMouseSettings(Get(), keep);
     CopyPadSettings(Get(), keep);
     Get().invincible = keep.invincible;
+    Get().infinite_ammo = keep.infinite_ammo;
     Get().noclip = keep.noclip;
     Get().profile = keep.profile;  // not a setting; empty opens the first start's profile popup
 }
@@ -839,6 +844,7 @@ void RestoreSettings() {
 void RestoreDefaults(int page) {
     if (page == kDebugPage) {
         Get().invincible = false;
+        Get().infinite_ammo = false;
         Get().noclip = false;
         Changed(false);
         return;

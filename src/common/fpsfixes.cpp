@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/fpsfixes.h"
+#include "common/fov.h"
 #include "common/input.h"
 #include "d3d/first_view.h"
 #include "xdk/hle.h"
@@ -121,6 +122,7 @@ PPC_FUNC(GUEST(Timer_Update)) {
     g_game_seconds += played;
     g_frame_seconds = played;
     if (played > 0.0) g_frames++;
+    fcip::StepCutsceneFov(played);
     static double menu_ms = 0.0;
     double ms = std::floor(MenuMs(GuestDouble(SYM_Timer + kTimerNow)));
     g_frame_ms = float(ms - menu_ms);
