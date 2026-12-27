@@ -26,6 +26,7 @@ bool MouseLookActive();
 // menu thread, each frame: whether the game's menus take input and PRESS START is up
 void NoteMenu(bool menu, bool title);
 bool InMenu();
+bool MenuInFront();  // the same for what is drawn, true as soon as play stops
 bool OnTitle();
 uint32_t LocalPlayer();  // the keyboard's CPlayer, in split screen the client on its port
 std::span<const uint32_t> SlotPlayers();  // each split screen client's CPlayer, 0 without one; guest thread only

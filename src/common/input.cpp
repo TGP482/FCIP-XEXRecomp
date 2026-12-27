@@ -469,6 +469,13 @@ bool InMenu() {
     uint64_t stamp = g_menu_ms;
     return stamp && NowMs() - stamp <= kGameplayTimeoutMs && !MouseLookActive();
 }
+
+bool MenuInFront() {
+    constexpr uint64_t kPlayStoppedMs = 50;  // past a console frame
+    uint64_t stamp = g_menu_ms;
+    return stamp && NowMs() - stamp <= kGameplayTimeoutMs && stamp > g_gameplay_ms + kPlayStoppedMs;
+}
+
 bool OnTitle() { return g_title; }
 
 void PressStart() {

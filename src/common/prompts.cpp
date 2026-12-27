@@ -97,6 +97,24 @@ bool Mentions(const std::u16string& text, std::string_view word) {
     return false;
 }
 
+template <size_t N>
+bool MentionsAny(const std::u16string& text, const std::string_view (&words)[N]) {
+    return std::ranges::any_of(words, [&text](std::string_view word) { return Mentions(text, word); });
+}
+
+int GlyphIndex(char16_t unit) {
+    for (int g = 0; g < kGlyphCount; g++)
+        if (R16(SYM_UIGlyph_table + uint32_t(g) * 2) == unit) return g;
+    return -1;
+}
+
+// "{A} CONTINUE" and "Press {A} to continue" are a menu's even before it takes input; word stems in the game's five
+// languages, WEITER alone only as a label
+constexpr std::string_view kContinueWords[] = {"continu", "fortsetz", "fortzusetz", "weiter mit"};
+bool MentionsContinue(const std::u16string& text) {
+    return MentionsAny(text, kContinueWords) || (GlyphIndex(text[0]) == kGlyphA && Mentions(text, "weiter"));
+}
+
 // a text entry takes Enter as A, Escape as B, Space as X and Backspace as Y; a trigger's prompt names Tab when it
 // switches to the symbols ("mbol" in SYMBOLS, SYMBOLES, SIMBOLI, SIMBOLOS), else Caps Lock for the letters' case
 uint8_t TextEntryKey(int index, const std::u16string& text) {
@@ -119,7 +137,8 @@ std::string MenuKeyText(int index, const std::u16string& text = {}) {
     uint8_t vk = 0;
     if (index == kGlyphA || (index == kGlyphStart && fcip::OnTitle())) vk = kEnter;
     if (index == kGlyphB) vk = K::Key(K::kPause, 0);
-    std::string key = vk && fcip::InMenu() ? Label(vk) : std::string();
+    bool menu = fcip::MenuInFront() || (index == kGlyphA && MentionsContinue(text));
+    std::string key = vk && menu ? Label(vk) : std::string();
     return key.empty() ? key : "(" + key + ")";
 }
 
@@ -233,29 +252,34 @@ void ToPc(uint32_t str) {
 }
 
 // X is interact, unless the text is about reloading ("To reload Press {X}")
-bool MentionsReload(const std::u16string& text) { return Mentions(text, "reload"); }
+constexpr std::string_view kReloadWords[] = {"reload", "recharg", "nachlad", "ricaric", "recarg"};
+// Y is feral run, unless the text is about the feral senses ("feral vision by pressing and holding {Y}")
+constexpr std::string_view kVisionWords[] = {"sens", "visi", "sinn", "sicht", "sentid"};
 
 uint32_t Block() {
     static const uint32_t block = mem::AllocSystem(kSlots * (kStringSize + kMaxUnits * 2));
     return block;
 }
 
-int GlyphIndex(char16_t unit) {
-    for (int g = 0; g < kGlyphCount; g++)
-        if (R16(SYM_UIGlyph_table + uint32_t(g) * 2) == unit) return g;
-    return -1;
+// a play button whose key depends on what the text is about
+Bind PlayBind(int index, const std::u16string& text) {
+    if (index == kGlyphX && MentionsAny(text, kReloadWords)) return {K::kReload, -1};
+    if (index == kGlyphY && MentionsAny(text, kVisionWords)) return {K::kFeralVision, -1};
+    return kBinds[index];
 }
 
-// the text with each bound icon swapped for its key; empty when nothing was swapped
-std::u16string WithKeyText(const std::u16string& text) {
+// the text of the tutorial popup, a menu page that names play's buttons
+std::atomic<uint32_t> g_tutorial{0};
+
+// the text with each bound icon swapped for its key, play's even in a menu; empty when nothing was swapped
+std::u16string WithKeyText(const std::u16string& text, bool play) {
     std::u16string out;
     bool swapped = false;
     for (size_t i = 0; i < text.size(); i++) {
         int index = GlyphIndex(text[i]);
         bool mouse = false;
-        std::string key = index >= 0 ? MenuKeyText(index, text) : std::string();
-        if (key.empty() && index == kGlyphX && MentionsReload(text)) key = KeyText({K::kReload, -1}, mouse);
-        else if (key.empty() && index >= 0 && !K::TextEntry()) key = KeyText(kBinds[index], mouse);
+        std::string key = index >= 0 && !play ? MenuKeyText(index, text) : std::string();
+        if (key.empty() && index >= 0 && !K::TextEntry()) key = KeyText(PlayBind(index, text), mouse);
         if (key.empty()) {
             out.push_back(text[i]);
             continue;
@@ -285,7 +309,7 @@ void WithKeys(PPCContext& ctx, uint8_t* base, PPCFunc& original) {
     uint32_t length = R32(str + kStringLength);
     uint32_t data = TextData(str);
     if (!length || length > kMaxUnits || data < 0x10000u) return original(ctx, base);
-    std::u16string out = WithKeyText(ReadText(data, length));
+    std::u16string out = WithKeyText(ReadText(data, length), elem == g_tutorial);
     if (out.empty() || out.size() >= kMaxUnits) return original(ctx, base);
 
     static std::atomic<uint32_t> next{0};
@@ -312,6 +336,25 @@ PPC_EXTERN_FUNC(GUEST_ORIG(Localise_ByName));
 // text element draw (vtable +8) and measure (vtable +0x54), r3 the element
 PPC_FUNC(GUEST(UIText_Draw)) { WithKeys(ctx, base, GUEST_ORIG(UIText_Draw)); }
 PPC_FUNC(GUEST(UIText_Measure)) { WithKeys(ctx, base, GUEST_ORIG(UIText_Measure)); }
+
+#if HAS_Tutorial_Show
+PPC_EXTERN_FUNC(GUEST_ORIG(Tutorial_Show));
+PPC_EXTERN_FUNC(GUEST_ORIG(UIText_SetText));
+
+static bool g_showing_tutorial = false;
+
+// (page, std::wstring): opens the tutorial popup, then sets its text
+PPC_FUNC(GUEST(Tutorial_Show)) {
+    g_showing_tutorial = true;
+    GUEST_ORIG(Tutorial_Show)(ctx, base);
+    g_showing_tutorial = false;
+}
+
+PPC_FUNC(GUEST(UIText_SetText)) {
+    if (g_showing_tutorial) g_tutorial = uint32_t(ctx.r[3]);
+    GUEST_ORIG(UIText_SetText)(ctx, base);
+}
+#endif
 
 // string table lookups by crc and by name, both return a wstring copy in r3
 PPC_FUNC(GUEST(Localise_ByCrc)) {
