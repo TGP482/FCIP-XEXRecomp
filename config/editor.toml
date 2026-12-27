@@ -522,6 +522,11 @@ call = "ViewShareF3"
 regs = ["f3"]
 after = true
 
+[[hook]]  # f7 = what is left of the aim zoom, f0 its share this update, f1 the frame time
+at = 0x82184E18
+call = "AimZoomStep"
+regs = ["f0", "f1", "f7"]
+
 [[hook]]  # f13 = a weapon's fire_rate, the least seconds between its shots
 at = 0x82245FB4
 call = "FireGap"

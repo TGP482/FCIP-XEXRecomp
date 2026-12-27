@@ -410,6 +410,27 @@ static double FrameShare(double share) { return 1.0 - std::pow(1.0 - share, Cons
 void ViewShareF1(PPCContext& ctx, uint8_t*) { ctx.f[1] = FrameShare(ctx.f[1]); }
 void ViewShareF3(PPCContext& ctx, uint8_t*) { ctx.f[3] = FrameShare(ctx.f[3]); }
 
+// Aim zoom
+
+// Aiming zooms by a share of what is left each update, the share growing to all of it over 12 console frames. At high
+// frame rates it was applied many more times on the way, so the zoom was done in half the time.
+
+constexpr double kZoomFrames = 12.0;
+
+// what those frames leave of the zoom, the nth keeping 1 - n / kZoomFrames of it
+static double ZoomLeft(double frames) {
+    double kept = std::lgamma(kZoomFrames) - std::lgamma(kZoomFrames - frames);
+    return std::exp(kept - frames * std::log(kZoomFrames));
+}
+
+// f7 = what is left, f0 = the share, just grown by the frame time f1
+void AimZoomStep(PPCContext& ctx, uint8_t*) {
+    double now = ctx.f[0] * kZoomFrames;
+    double last = now - ctx.f[1] / fcip::kConsoleFrame;
+    if (now == last || now >= kZoomFrames) return;
+    ctx.f[7] *= (1.0 - ZoomLeft(now) / ZoomLeft(last)) / ctx.f[0];
+}
+
 // Blinking HUD
 
 // The HUD's low adrenaline and breath bars and the chosen marker on the radar and compass blink by adding the frame
