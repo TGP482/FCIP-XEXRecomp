@@ -233,20 +233,25 @@ void WriteText(uint32_t data, const std::u16string& text) {
     W16(data + uint32_t(text.size()) * 2, 0);
 }
 
+template <size_t N>
+bool SwapAll(std::u16string& text, const Swap (&swaps)[N]) {
+    bool changed = false;
+    for (const Swap& swap : swaps) {
+        for (size_t at; (at = text.find(swap.from)) != std::u16string::npos;) {
+            text.replace(at, swap.from.size(), swap.to);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 // the wstring the lookup returned
 void ToPc(uint32_t str) {
     uint32_t length = R32(str + kStringLength);
     uint32_t data = TextData(str);
     if (length < 6 || length > kMaxUnits || data < 0x10000u) return;
     std::u16string text = ReadText(data, length);
-    bool changed = false;
-    for (const Swap& swap : kPcText) {
-        for (size_t at; (at = text.find(swap.from)) != std::u16string::npos;) {
-            text.replace(at, swap.from.size(), swap.to);
-            changed = true;
-        }
-    }
-    if (!changed) return;
+    if (!SwapAll(text, kPcText)) return;
     WriteText(data, text);
     W32(str + kStringLength, uint32_t(text.size()));
 }
@@ -255,6 +260,29 @@ void ToPc(uint32_t str) {
 constexpr std::string_view kReloadWords[] = {"reload", "recharg", "nachlad", "ricaric", "recarg"};
 // Y is feral run, unless the text is about the feral senses ("feral vision by pressing and holding {Y}")
 constexpr std::string_view kVisionWords[] = {"sens", "visi", "sinn", "sicht", "sentid"};
+
+// the pad holds Y for the feral senses, their key only takes a press
+constexpr Swap kVisionText[] = {
+    {u" and holding", u""},
+    {u" and Hold", u""},
+    {u" and hold", u""},
+    {u" for a few seconds", u""},
+    {u"longuement ", u""},
+    {u" quelques secondes", u""},
+    {u"rücken und halten", u"rücken"},
+    {u"halten Sie", u"drücken Sie"},
+    {u"Halten Sie", u"Drücken Sie"},
+    {u" gedrückt", u""},
+    {u" einige Sekunden lang", u""},
+    {u"tieni premuto", u"premi"},
+    {u"Tieni premuto", u"Premi"},
+    {u" senza rilasciare", u""},
+    {u" per qualche secondo", u""},
+    {u" y manteniendo", u""},
+    {u" y mantén", u""},
+    {u"Mantén", u"Presiona"},
+    {u" unos segundos", u""},
+};
 
 uint32_t Block() {
     static const uint32_t block = mem::AllocSystem(kSlots * (kStringSize + kMaxUnits * 2));
@@ -272,7 +300,9 @@ Bind PlayBind(int index, const std::u16string& text) {
 std::atomic<uint32_t> g_tutorial{0};
 
 // the text with each bound icon swapped for its key, play's even in a menu; empty when nothing was swapped
-std::u16string WithKeyText(const std::u16string& text, bool play) {
+std::u16string WithKeyText(std::u16string text, bool play) {
+    char16_t y = char16_t(R16(SYM_UIGlyph_table + kGlyphY * 2));
+    if (text.find(y) != std::u16string::npos && MentionsAny(text, kVisionWords)) SwapAll(text, kVisionText);
     std::u16string out;
     bool swapped = false;
     for (size_t i = 0; i < text.size(); i++) {
