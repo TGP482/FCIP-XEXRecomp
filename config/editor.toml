@@ -754,6 +754,11 @@ call = "ImageQuad"
 regs = ["r1"]
 
 # instruction hooks, defined in src/common/input.cpp
+[[hook]]  # r3 and r4 = the look stick's axes, f1 = their dead zone, before it is cut from each
+at = 0x8241410C
+call = "LookDeadZone"
+regs = ["r3", "r4", "f1"]
+
 [[hook]]  # r31 the player, as CPlayer::UpdateView starts the head bone's path to the camera angles
 at = 0x821637C8
 call = "RawViewAngles"

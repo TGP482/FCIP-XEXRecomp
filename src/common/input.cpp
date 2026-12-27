@@ -82,6 +82,16 @@ constexpr uint32_t kEntrySlot = 0x08;
 // CAimHelper: when the stick first reached full tilt, the turn speed ramping from it; 0 restarts at the base speed
 constexpr uint32_t kHelperYawSince = 0xBC;
 constexpr uint32_t kHelperPitchSince = 0xC0;
+constexpr uint32_t kHelperSpeeds = 0xDC;  // an entry per sensitivity, its base and top turn speeds
+constexpr uint32_t kSpeedsEntry = 0x20;
+constexpr uint32_t kHelperSensitivity = 0x108;
+
+// one axis of the look in CAimHelper: raw stick, turn speed, stick after its curve, and its speeds in the entry
+struct LookAxis {
+    uint32_t stick, turn, tilt, since, base, top;
+};
+constexpr LookAxis kLookYaw{0xA4, 0xAC, 0xEC, kHelperYawSince, 0x08, 0x0C};
+constexpr LookAxis kLookPitch{0xA8, 0xB0, 0xF0, kHelperPitchSince, 0x18, 0x1C};
 
 // cl_aimingHelper and cl_display_hud: ICVars the game object holds, their value through an int pointer at +0x10
 constexpr uint32_t kCVarValuePtr = 0x10;
@@ -441,6 +451,23 @@ void HoldToAim(uint32_t player, uint32_t cmd, bool held) {
     was_in = in;
 }
 
+// The game speeds up only the axis the stick leans to most, so the other lagged on diagonals. It now gets the same share
+// of its own speed up, less the further it is from the diagonal.
+void EvenDiagonal(uint32_t helper, const LookAxis& lead, const LookAxis& other) {
+    float lead_stick = std::fabs(GF(helper + lead.stick));
+    float lead_tilt = std::fabs(GF(helper + lead.tilt));
+    if (lead_stick == 0.0f || lead_tilt == 0.0f) return;
+    uint32_t speeds = R32(helper + kHelperSpeeds) + R32(helper + kHelperSensitivity) * kSpeedsEntry;
+    float lead_base = GF(speeds + lead.base);
+    float lead_gain = GF(speeds + lead.top) - lead_base;
+    if (lead_gain <= 0.0f) return;
+    float share = std::clamp((std::fabs(GF(helper + lead.turn)) / lead_tilt - lead_base) / lead_gain, 0.0f, 1.0f);
+    float lean = std::fabs(GF(helper + other.stick)) / lead_stick;
+    float base = GF(speeds + other.base);
+    float speed = base + (GF(speeds + other.top) - base) * share * lean;
+    WF(helper + other.turn, speed * GF(helper + other.tilt));
+}
+
 // a tracker handed a press: tap for a positive time, a finished hold for a negative one
 void Press(uint32_t tracker, float time) {
     WF(tracker + kTrackerTime, time);
@@ -615,6 +642,22 @@ PPC_FUNC(GUEST(Input_Update)) {
     GUEST_ORIG(Input_Update)(ctx, base);
 }
 
+// r3 and r4 the look stick's axes, f1 the dead zone about to be cut from each. A diagonal lost far more to it than a
+// straight push and never reached full speed, so it is pushed out to keep what a straight push of its tilt would.
+void LookDeadZone(PPCContext& ctx, uint8_t*) {
+    uint32_t x = uint32_t(ctx.r[3]);
+    uint32_t y = uint32_t(ctx.r[4]);
+    float zone = float(ctx.f[1]);
+    auto kept = [zone](float tilt) { return std::clamp((std::fabs(tilt) - zone) / (1.0f - zone), 0.0f, 1.0f); };
+    float both = std::hypot(kept(GF(x)), kept(GF(y)));
+    float straight = kept(std::hypot(GF(x), GF(y)));
+    if (both == 0.0f || both >= straight) return;
+    for (uint32_t axis : {x, y}) {
+        float tilt = GF(axis);
+        if (kept(tilt) > 0.0f) WF(axis, std::copysign(zone + (1.0f - zone) * kept(tilt) * straight / both, tilt));
+    }
+}
+
 // (this, cmd): clamps the move vector and applies the walk key
 PPC_FUNC(GUEST(CPlayer_ProcessMovements)) {
     if (uint32_t cmd = uint32_t(ctx.r[4])) OnMovement(uint32_t(ctx.r[3]), cmd);
@@ -697,7 +740,8 @@ PPC_FUNC(GUEST(CPlayer_Zoom)) {
 PPC_FUNC(GUEST(CPlayer_Fire)) {
     uint32_t player = uint32_t(ctx.r[3]);
     uint32_t cmd = uint32_t(ctx.r[4]);
-    bool second = Local(player, cmd) && (ctx.r[5] & 0xFF) && AkimboKeys(player) && Held(K::kAim);
+    bool second = Local(player, cmd) && !InCutscene(player) && (ctx.r[5] & 0xFF) && AkimboKeys(player) &&
+                  Held(K::kAim);
     uint32_t actions = second ? R32(cmd + kCmdActions) : 0;
     if (second) W32(cmd + kCmdActions, actions | kSecondaryFireBit);
     GUEST_ORIG(CPlayer_Fire)(ctx, base);
@@ -753,11 +797,18 @@ PPC_FUNC(GUEST(CPlayer_FireWeapon)) {
 // (helper): the stick's turn speeds; with aim acceleration off the ramp never starts
 PPC_FUNC(GUEST(CAimHelper_TurnSpeeds)) {
     uint32_t helper = uint32_t(ctx.r[3]);
+    bool yaw = std::fabs(GF(helper + kLookYaw.tilt)) >= std::fabs(GF(helper + kLookPitch.tilt));
+    const LookAxis& lead = yaw ? kLookYaw : kLookPitch;
+    const LookAxis& other = yaw ? kLookPitch : kLookYaw;
     if (!fcip::Get().aim_acceleration) {
         W32(helper + kHelperYawSince, 0);
         W32(helper + kHelperPitchSince, 0);
+    } else if (!R32(helper + lead.since)) {
+        // the stick crossed the diagonal: the ramp goes on where the other axis had it
+        W32(helper + lead.since, R32(helper + other.since));
     }
     GUEST_ORIG(CAimHelper_TurnSpeeds)(ctx, base);
+    EvenDiagonal(helper, lead, other);
 }
 
 // (helper, cmd): mouse look and the gyro add this frame's turn; the aiming helper is off for the call while the

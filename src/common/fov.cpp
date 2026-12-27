@@ -96,8 +96,9 @@ void fcip::StepCutsceneFov(double seconds) {
     static uint32_t last_player = 0;
     uint32_t player = LocalPlayer();
     bool cutscene = GuestOk(player) && R8(player + kPlayerCutscene);
-    // a new player starts in place, a level can open on a cutscene
-    double step = player == last_player ? seconds / kBlendSeconds : 1.0;
+    bool changed = Get().fov != 90.0f || Get().viewmodel_fov != 90.0f;
+    // the default angles cut like the game does; a new player starts in place, a level can open on a cutscene
+    double step = changed && player == last_player ? seconds / kBlendSeconds : 1.0;
     last_player = player;
     g_cutscene = float(std::clamp(g_cutscene + (cutscene ? step : -step), 0.0, 1.0));
 }
