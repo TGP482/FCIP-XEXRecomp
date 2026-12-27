@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 namespace gpu {
 
@@ -771,6 +772,7 @@ private:
 
     std::string Source(const Alu& a, int n, bool force_const);
     std::string VectorExpr(const Alu& a);
+    std::string DotExpr(const Alu& a, int terms);
     bool FetchedSource(const Alu& a, int n) const;
     std::string CompareHook(const Alu& a);
     std::string Sampler(uint32_t t) const;
@@ -889,6 +891,22 @@ std::string Translator::CompareHook(const Alu& a) {
     return hooked;
 }
 
+// the terms added in the constant's order. The compiler shuffles them from shader to shader, and passes over the same
+// mesh then round apart and fight in depth
+std::string Translator::DotExpr(const Alu& a, int terms) {
+    std::string order(kComp, terms);
+    int constant = !a.IsReg(2) ? 2 : 1;
+    if (!Pixel() && !a.IsReg(constant)) {
+        auto component = [&](char c) {
+            int i = int(std::strchr(kComp, c) - kComp);
+            return (Bits(a.Swizzle(constant), 2 * i, 2) + i) & 3;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](char l, char r) { return component(l) < component(r); });
+    }
+    if (terms == 3) order += order.back();
+    return F("xdot%d(s1.%s, s2.%s).xxxx", terms, order.c_str(), order.c_str());
+}
+
 std::string Translator::VectorExpr(const Alu& a) {
     switch (a.VectorOp()) {
         case kAdd: return "s1 + s2";
@@ -906,8 +924,8 @@ std::string Translator::VectorExpr(const Alu& a) {
         case kCndE: return "select(s1 == 0, s2, s3)";
         case kCndGte: return "select(s1 >= 0, s2, s3)";
         case kCndGt: return "select(s1 > 0, s2, s3)";
-        case kDot4: return "xdot4(s1, s2).xxxx";
-        case kDot3: return "xdot3(s1, s2).xxxx";
+        case kDot4: return DotExpr(a, 4);
+        case kDot3: return DotExpr(a, 3);
         case kDot2Add: return "(xdot2(s1, s2) + s3.x).xxxx";
         case kCube: return "Cube(s1)";
         case kMax4: return "max(max(s1.x, s1.y), max(s1.z, s1.w)).xxxx";
