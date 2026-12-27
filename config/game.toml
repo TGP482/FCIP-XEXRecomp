@@ -665,6 +665,36 @@ at = 0x8227DFD0
 call = "AimZoomStep"
 regs = ["f0", "f1", "f7"]
 
+[[hook]]  # f12 = 4, the rate the gun's pitch trails the view at
+at = 0x8225CBC8
+call = "EaseRateF12"
+regs = ["f12"]
+after = true
+
+[[hook]]  # f13 = the same for its yaw
+at = 0x8225DCD0
+call = "EaseRateF13"
+regs = ["f13"]
+after = true
+
+[[hook]]  # f10 = the rate a character's aim or a riding view's angle closes in at
+at = 0x82242CF8
+call = "EaseRateF10"
+regs = ["f10"]
+after = true
+
+[[hook]]  # f1 = the same for the aim of a gunner or another console's player
+at = 0x82242068
+call = "EaseRateF1"
+regs = ["f1"]
+after = true
+
+[[hook]]  # f12 = the share the grass around a crawling player fades by, f31 = 2, its rate
+at = 0x82255C9C
+call = "GrassFadeShare"
+regs = ["f12", "f31"]
+after = true
+
 [[hook]]  # f13 = a weapon's fire_rate, the least seconds between its shots
 at = 0x82283D2C
 call = "FireGap"

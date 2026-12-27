@@ -439,6 +439,27 @@ static double FrameShare(double share) { return 1.0 - std::pow(1.0 - share, Cons
 void ViewShareF1(PPCContext& ctx, uint8_t*) { ctx.f[1] = FrameShare(ctx.f[1]); }
 void ViewShareF3(PPCContext& ctx, uint8_t*) { ctx.f[3] = FrameShare(ctx.f[3]); }
 
+// Eases
+
+// The gun's sway, a character's aim, a riding view's return to the middle and the grass fading around a crawling player
+// close in by a rate times the frame time, which in the console's long frames adds up to more, so at high frame rates
+// they lagged behind.
+
+// the rate whose steps add up to the console's
+static double EaseRate(double rate) {
+    double frame = fcip::FrameTime();
+    return frame > 0.0 ? FrameShare(rate * fcip::kConsoleFrame) / frame : rate;
+}
+
+// the rate just loaded
+void EaseRateF1(PPCContext& ctx, uint8_t*) { ctx.f[1] = EaseRate(ctx.f[1]); }
+void EaseRateF10(PPCContext& ctx, uint8_t*) { ctx.f[10] = EaseRate(ctx.f[10]); }
+void EaseRateF12(PPCContext& ctx, uint8_t*) { ctx.f[12] = EaseRate(ctx.f[12]); }
+void EaseRateF13(PPCContext& ctx, uint8_t*) { ctx.f[13] = EaseRate(ctx.f[13]); }
+
+// f12 = the frame's share, f31 the rate
+void GrassFadeShare(PPCContext& ctx, uint8_t*) { ctx.f[12] = FrameShare(ctx.f[31] * fcip::kConsoleFrame); }
+
 // Aim zoom
 
 // Aiming zooms by a share of what is left each update, the share growing to all of it over 12 console frames. At high
