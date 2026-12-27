@@ -7,6 +7,7 @@
 #include "common/input.h"
 #include "common/keys.h"
 #include "common/menu.h"
+#include "common/menu_font.h"
 #include "common/panel_colors.h"
 #include "common/settings.h"
 #include "image_symbols.h"
@@ -81,6 +82,7 @@ const app::GameInfo app::kGame = {
     .pad = Pad,
     .rumble = fcip::GameRumble,
     .talk_key = TalkKey,
+    .picture_font = kEditor ? nullptr : fcip::MenuFont,  // the editor's own panels would get it too
     .compiler_colours = {
         .background = Argb(fcip::kPanelBg),
         .text = Argb(fcip::kText),
