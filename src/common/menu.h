@@ -29,6 +29,8 @@ bool MenuMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
 inline void (*g_menu_tick)(PPCContext& ctx, uint32_t mgr) = nullptr;
 // default.xex's debug page: queues a story level by folder name, false before START at the title screen
 inline bool (*g_load_level)(const char* folder) = nullptr;
+// default.xex's saved profile takes over the stats, achievements and saves before the game reads them
+inline void (*g_use_profile)() = nullptr;
 // FCIPEditor.exe's desktop editor around the 3D view, drawn first in the ImGui frame; true while it is up, when it
 // takes the mouse from the game
 inline bool (*g_editor_ui)(double fps) = nullptr;

@@ -41,6 +41,7 @@ void Loaded() {
     if (kEditor) xam::SplitContent(kUserMapContent, kPublishedMap, (maps / "published").string());
     std::filesystem::create_directories(fcip::CustomLevelsFolder(), ec);
     kernel::MountDiscOverlay("Levels", fcip::CustomLevelsFolder().string());
+    if (fcip::g_use_profile) fcip::g_use_profile();
     if (!kEditor) return;
     std::filesystem::remove_all(fcip::NewLevelsFolder(), ec);
     kernel::MountDiscOverlay("Levels", fcip::NewLevelsFolder().string());

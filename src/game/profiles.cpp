@@ -15,6 +15,7 @@
 
 #include "app/app.h"
 #include "app/panel.h"
+#include "common/menu.h"
 #include "common/settings.h"
 #include "common/translations.h"
 #include "core/log.h"
@@ -158,6 +159,13 @@ void UseProfileFiles(const std::string& name) {
     if (name.empty()) return;
     for (const char* prefix : kSavePrefixes) xam::SplitContent(kSavedGameContent, prefix, (Folder() / name).string());
 }
+
+// at every start: a level change is a new process that never sees the main menu
+void UseSavedProfile() {
+    if (!fcip::Get().profile.empty()) UseProfileFiles(fcip::Get().profile);
+}
+
+const bool g_registered = (fcip::g_use_profile = UseSavedProfile, true);
 
 // a gamertag: a letter first, then letters, digits and single spaces, none at the end
 bool NameAllowed(const std::string& name) {
@@ -336,10 +344,7 @@ bool ListShown(PPCContext& ctx, uint32_t menu) {
 
 }  // namespace
 
-void fcip::profiles::NoteMainMenu() {
-    if (!g_main_seen) UseProfileFiles(Get().profile);
-    g_main_seen = true;
-}
+void fcip::profiles::NoteMainMenu() { g_main_seen = true; }
 
 void fcip::profiles::Tick(PPCContext& ctx) {
     if (!g_main_seen || g_asked || !Get().profile.empty()) return;
