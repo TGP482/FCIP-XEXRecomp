@@ -1607,6 +1607,7 @@ bool VulkanBackend::CreateDevice() {
     want_border.customBorderColors = want_border.customBorderColorWithoutFormat = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = f13.synchronization2 = VK_TRUE;
+    f13.shaderDemoteToHelperInvocation = VK_TRUE;  // what DXC makes of discard, always there in Vulkan 1.3
     f13.pipelineCreationCacheControl = cache_control_;
     if (custom_border_) f13.pNext = &want_border;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};

@@ -3729,7 +3729,11 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     }
     if (caster_vertices) StreamOutCasters(caster, c);
     cl_->DrawIndexedInstanced(count, 1, 0, a.base_vertex, 0);
-    if (caster_vertices) cl_->SOSetTargets(0, 1, nullptr);
+    if (caster_vertices) {
+        // vkd3d-proton reads the view even to unbind
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW none{};
+        cl_->SOSetTargets(0, 1, &none);
+    }
     binds_.valid = true;
     if (cap_) {
         uint32_t rt = bound.rt ? bound.rt->surface.base : 0;
