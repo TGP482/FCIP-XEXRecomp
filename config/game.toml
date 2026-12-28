@@ -208,13 +208,15 @@ Shader_CompileVertex = 0x82502358
 Technique_Bind = 0x82501338
 
 # CryGame, the debug page: the game's update, command queue, story start, loading screen minimum, the player
-# script's property writes and an entity's EnablePhysics
+# script's property writes, a new script object, and an entity's EnablePhysics and damage
 Entity_EnablePhysics = 0x820B7E90
+Entity_OnDamage = 0x820BAFB0  # (entity, the hit's script object)
 Game_Command = 0x820EA4F8
 Game_Update = 0x8220D008
 LoadingScreen_Wait = 0x82156AB0
 Player_SetClip = 0x822455E8  # (player, hand, rounds) the weapon in hand's
 Player_SetProperty = 0x8210A788
+ScriptObject_Create = 0x820B0380  # (pointer to fill, 1 for an empty one)
 SaveManager_NewStory = 0x8222AE98
 
 # CryGame, level loading (level_loading.cpp): a level's load under its loading screen, and one frame of that screen
@@ -396,10 +398,12 @@ SoftEntity_vtable = 0x8207E630
 # CryEntitySystem
 EntitySystem_pointer = 0x829122B0
 
-# CryScriptSystem: its object and the names of the frame time and the time scripts read
+# CryScriptSystem: its object and the names of the frame time and the time scripts read, a hit's shooter and its id
 ScriptSystem_pointer = 0x8291288C
 ScriptFrameTime_name = 0x8206E4B8  # "_frametime"
 ScriptTime_name = 0x8206E4B0  # "_time"
+ScriptShooter_name = 0x820476CC  # "shooter"
+ScriptId_name = 0x820467EC  # "id"
 
 # CryGame, the debug page: the save and user managers
 SaveManager_pointer = 0x8293A79C

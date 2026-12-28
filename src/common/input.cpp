@@ -758,17 +758,17 @@ PPC_FUNC(GUEST(CPlayer_Zoom)) {
     if (lock) W8(player + kPlayerBlurLock, saved);
 }
 
-// (player, cmd, u8 can_fire): SECONDARY_FIRE fires the second gun in akimbo and throws otherwise, so it only rides
-// the aim key while the guns can fire
+// (player, cmd, u8 can_fire): SECONDARY_FIRE fires the second gun in akimbo and throws otherwise. In akimbo only the
+// aim key gives it, and only while the guns can fire; the throw key does nothing, as the pad has no throw there.
 PPC_FUNC(GUEST(CPlayer_Fire)) {
     uint32_t player = uint32_t(ctx.r[3]);
     uint32_t cmd = uint32_t(ctx.r[4]);
-    bool second = Local(player, cmd) && !InCutscene(player) && (ctx.r[5] & 0xFF) && AkimboKeys(player) &&
-                  Held(K::kAim);
-    uint32_t actions = second ? R32(cmd + kCmdActions) : 0;
-    if (second) W32(cmd + kCmdActions, actions | kSecondaryFireBit);
+    bool akimbo = Local(player, cmd) && AkimboKeys(player);
+    bool second = akimbo && !InCutscene(player) && (ctx.r[5] & 0xFF) && Held(K::kAim);
+    uint32_t actions = akimbo ? R32(cmd + kCmdActions) : 0;
+    if (akimbo) W32(cmd + kCmdActions, second ? actions | kSecondaryFireBit : actions & ~kSecondaryFireBit);
     GUEST_ORIG(CPlayer_Fire)(ctx, base);
-    if (second) W32(cmd + kCmdActions, actions);
+    if (akimbo) W32(cmd + kCmdActions, actions);
 }
 
 // (player, cmd): the pad's Y is a tap for feral run and a hold for feral vision. The keys get one each, both on the

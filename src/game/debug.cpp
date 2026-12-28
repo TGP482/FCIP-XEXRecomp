@@ -1,7 +1,8 @@
 // default.xex's debug page. Invincibility keeps script writes from lowering the player's health. Infinite ammo keeps
-// the gun's clip full and doesn't count the grenades thrown. A level starts at once from the menus; in a level it goes
-// through the game's own level change, which relaunches the title with "-map <level>" and the story's state. A level
-// starting without a story gets one as PLAY A GAME WITHOUT SAVING makes, else it crashes on its first save.
+// the gun's clip full and doesn't count the grenades thrown. One shot kills empties a character's health once a hit by
+// the player lowers it. A level starts at once from the menus; in a level it goes through the game's own level change,
+// which relaunches the title with "-map <level>" and the story's state. A level starting without a story gets one as
+// PLAY A GAME WITHOUT SAVING makes, else it crashes on its first save.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "common/custom_levels.h"
 #include "common/input.h"
@@ -23,7 +25,8 @@ using namespace kernel;
 
 namespace {
 
-constexpr uint32_t kPlayerHealth = 0xE8;  // CPlayer, the script's cnt.health
+constexpr uint32_t kPlayerEntity = 0x04;  // CPlayer
+constexpr uint32_t kPlayerHealth = 0xE8;  // the script's cnt.health
 constexpr uint32_t kPlayerWeapon = 0x2CC;
 constexpr uint32_t kPlayerAkimbo = 0x8E0;  // u8
 constexpr uint32_t kClipLeft = 0x0C;  // weapon: rounds in each hand's gun
@@ -31,6 +34,13 @@ constexpr uint32_t kClipRight = 0x14;
 constexpr uint32_t kWeaponClass = 0x40;
 constexpr uint32_t kClassFireParams = 0x240;  // an array of them, the first the gun's main fire
 constexpr uint32_t kBulletsPerClip = 0x24;
+constexpr uint32_t kPlayerUpdate = 0x20;  // vtable
+constexpr uint32_t kEntityId = 0xB8;
+constexpr uint32_t kEntityContainer = 0x254;  // a character's CPlayer
+// a script object's vtable
+constexpr uint32_t kScriptGetObject = 0x44;  // (this, name, object to fill)
+constexpr uint32_t kScriptGetInt = 0x54;     // (this, name, int to fill)
+constexpr uint32_t kScriptRelease = 0x124;
 constexpr uint32_t kStorySlot = 0x30;   // save manager: the running story, null outside one
 constexpr uint32_t kProfile = 8;        // user manager: the player's profile
 constexpr uint32_t kProfileActive = 0x254;  // set once START picks a pad
@@ -41,6 +51,7 @@ constexpr uint32_t kEvolution = 1;
 constexpr uint32_t kNoSaving = 1;
 
 std::atomic<const char*> g_level{nullptr};
+uint32_t g_victim = 0;  // the character taking a hit from the player, for one shot kills
 
 // a player has pressed START at the title screen
 bool SignedIn() {
@@ -131,11 +142,33 @@ void FillClip() {
     if (R8(player + kPlayerAkimbo)) fill(kClipLeft);
 }
 
+uint32_t Method(uint32_t object, uint32_t slot) { return R32(R32(object) + slot); }
+
+bool ShotByPlayer(PPCContext& ctx, uint32_t hit) {
+    uint32_t player = fcip::LocalPlayer();
+    if (!player) return false;
+    static const uint32_t out = mem::AllocSystem(8);  // the shooter's script object, then its id
+    CallGuest(ctx, SYM_ScriptObject_Create, {out, 1});
+    uint32_t shooter = R32(out);
+    W32(out + 4, 0);
+    if (CallGuest(ctx, Method(hit, kScriptGetObject), {hit, SYM_ScriptShooter_name, shooter}) & 0xFF)
+        CallGuest(ctx, Method(shooter, kScriptGetInt), {shooter, SYM_ScriptId_name, out + 4});
+    CallGuest(ctx, Method(shooter, kScriptRelease), {shooter});
+    return R32(out + 4) == R32(R32(player + kPlayerEntity) + kEntityId);
+}
+
+// an AI character's CPlayer, 0 for the player and for things
+uint32_t AiCharacter(uint32_t entity) {
+    uint32_t container = R32(entity + kEntityContainer);
+    return container && Method(container, kPlayerUpdate) == SYM_AIPlayer_Update ? container : 0;
+}
+
 }  // namespace
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Game_Command));
 PPC_EXTERN_FUNC(GUEST_ORIG(LoadingScreen_Wait));
 PPC_EXTERN_FUNC(GUEST_ORIG(Game_Update));
+PPC_EXTERN_FUNC(GUEST_ORIG(Entity_OnDamage));
 PPC_EXTERN_FUNC(GUEST_ORIG(Player_SetClip));
 PPC_EXTERN_FUNC(GUEST_ORIG(Player_SetProperty));
 
@@ -166,11 +199,23 @@ PPC_FUNC(GUEST(Game_Update)) {
     GUEST_ORIG(Game_Update)(ctx, base);
 }
 
+// (entity, the hit's script object): its script takes the damage off before this returns
+PPC_FUNC(GUEST(Entity_OnDamage)) {
+    uint32_t victim = fcip::Get().one_shot_kills ? AiCharacter(uint32_t(ctx.r[3])) : 0;
+    if (victim && !ShotByPlayer(ctx, uint32_t(ctx.r[4]))) victim = 0;
+    uint32_t outer = std::exchange(g_victim, victim);
+    GUEST_ORIG(Entity_OnDamage)(ctx, base);
+    g_victim = outer;
+}
+
 // a script write to a player's cnt property; every health loss goes through here
 PPC_FUNC(GUEST(Player_SetProperty)) {
     uint32_t player = fcip::LocalPlayer();
     uint32_t before = player ? R32(player + kPlayerHealth) : 0;
+    uint32_t victim = g_victim;
+    float victim_before = victim ? GF(victim + kPlayerHealth) : 0.0f;
     GUEST_ORIG(Player_SetProperty)(ctx, base);
+    if (victim && GF(victim + kPlayerHealth) < victim_before) W32(victim + kPlayerHealth, 0);
     if (!player || !fcip::Get().invincible) return;
     bool lowered = GF(player + kPlayerHealth) < std::bit_cast<float>(before);
     if (lowered) W32(player + kPlayerHealth, before);
