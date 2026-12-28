@@ -22,6 +22,7 @@
 #include "editor/tools.h"
 #include "leveleditor/archetypes.h"
 #include "leveleditor/guest.h"
+#include "leveleditor/node_edit.h"
 #include "leveleditor/undo.h"
 #include "xdk/hle.h"
 
@@ -128,21 +129,6 @@ void Queue(Edit edit) {
 
 std::string Tag(uint32_t node) { return GuestString(node + kNodeTag); }
 
-std::vector<XmlAttribute> Attributes(uint32_t node) {
-    std::vector<XmlAttribute> out;
-    for (uint32_t a = R32(node + kNodeAttrFirst); a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
-        out.push_back({GuestString(a + kAttrKey), GuestString(a + kAttrValue)});
-    }
-    return out;
-}
-
-std::string Find(const std::vector<XmlAttribute>& attributes, const char* key) {
-    for (const XmlAttribute& a : attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
 bool ParseVec3(const std::string& text, float out[3]) {
     return std::sscanf(text.c_str(), "%f,%f,%f", &out[0], &out[1], &out[2]) == 3;
 }
@@ -153,14 +139,7 @@ std::string FormatVec3(const std::array<float, 3>& v) {
     return text;
 }
 
-uint32_t ChildTagged(uint32_t node, const char* tag) {
-    for (uint32_t i = 0; i < ChildCount(node); i++) {
-        if (Tag(ChildAt(node, i)) == tag) return ChildAt(node, i);
-    }
-    return 0;
-}
-
-uint32_t ObjectsNode() { return g_mission ? ChildTagged(g_mission, kObjects) : 0; }
+uint32_t ObjectsNode() { return g_mission ? XmlChild(g_mission, kObjects) : 0; }
 
 void Release(PPCContext& ctx, uint32_t& node) {
     if (node) CallGuest(ctx, Method(node, kNodeRelease), {node});
@@ -186,7 +165,7 @@ bool IsAiObject(uint32_t node) {
 void ReadElements(uint32_t node, const XmlElement& at, std::vector<XmlElement>& out) {
     XmlElement e = at;
     e.tag = Tag(node);
-    e.attributes = Attributes(node);
+    e.attributes = XmlAttributes(node);
     out.push_back(e);
     for (uint32_t i = 0; i < ChildCount(node); i++) {
         XmlElement child{at.depth + 1, at.path, {}, {}};
@@ -203,14 +182,14 @@ AiObject ReadObject(uint32_t node) {
     o.type = Find(attributes, "Type");
     o.name = Find(attributes, "Name");
     o.placed = ParseVec3(Find(attributes, "Pos"), o.pos);
-    uint32_t points = ChildTagged(node, kPoints);
+    uint32_t points = XmlChild(node, kPoints);
     for (uint32_t i = 0; points && i < ChildCount(points); i++) {
         std::array<float, 3> p{};
-        if (ParseVec3(Find(Attributes(ChildAt(points, i)), "Pos"), p.data())) o.points.push_back(p);
+        if (ParseVec3(XmlValue(ChildAt(points, i), "Pos"), p.data())) o.points.push_back(p);
     }
-    uint32_t entities = ChildTagged(node, kEntities);
+    uint32_t entities = XmlChild(node, kEntities);
     for (uint32_t i = 0; entities && i < ChildCount(entities); i++) {
-        o.entities.push_back(Find(Attributes(ChildAt(entities, i)), "Name"));
+        o.entities.push_back(XmlValue(ChildAt(entities, i), "Name"));
     }
     return o;
 }
@@ -230,7 +209,7 @@ void Refresh() {
         std::string tag = Tag(node);
         if (tag == kObject) next.objects.push_back(ReadObject(node));
         if (tag != kEntity) continue;
-        std::vector<XmlAttribute> attributes = Attributes(node);
+        std::vector<XmlAttribute> attributes = XmlAttributes(node);
         std::string layer = Find(attributes, "Layer");
         uint32_t id = uint32_t(std::strtoul(Find(attributes, "EntityId").c_str(), nullptr, 10));
         if (!layer.empty()) next.layers[id] = layer;
@@ -264,7 +243,7 @@ void RemoveChild(PPCContext& ctx, uint32_t parent, uint32_t child) {
 // the mission's AI objects, referenced once each, and its Objects node taken out
 std::vector<uint32_t> TakeAiObjects(PPCContext& ctx, uint32_t mission) {
     std::vector<uint32_t> taken;
-    uint32_t objects = ChildTagged(mission, kObjects);
+    uint32_t objects = XmlChild(mission, kObjects);
     if (!objects) return taken;
     for (uint32_t i = 0; i < ChildCount(objects); i++) {
         uint32_t node = ChildAt(objects, i);
@@ -305,7 +284,7 @@ void AddMissing(PPCContext& ctx, uint32_t to, uint32_t from, int depth) {
             W32(g_scratch + kScratchRef, child);
             CallGuest(ctx, Method(to, kNodeAddChild), {to, g_scratch + kScratchRef});
         } else if (depth > 0) {
-            if (uint32_t same = ChildTagged(to, tag.c_str())) AddMissing(ctx, same, child, depth - 1);
+            if (uint32_t same = XmlChild(to, tag)) AddMissing(ctx, same, child, depth - 1);
         }
     }
 }
@@ -314,7 +293,7 @@ std::string UniqueName(const std::string& type) {
     std::set<std::string> names;
     uint32_t objects = ObjectsNode();
     for (uint32_t i = 0; i < ChildCount(objects); i++) {
-        names.insert(Find(Attributes(ChildAt(objects, i)), "Name"));
+        names.insert(XmlValue(ChildAt(objects, i), "Name"));
     }
     for (int n = 1;; n++) {
         std::string name = type + std::to_string(n);
@@ -385,7 +364,7 @@ uint32_t Clone(PPCContext& ctx, uint32_t node) {
 }
 
 std::string Label(const std::string& what, uint32_t object) {
-    return what + " " + Find(Attributes(object), "Name");
+    return what + " " + XmlValue(object, "Name");
 }
 
 // the edit runs only while its object is still one of the mission's; undo puts its content back
@@ -476,7 +455,7 @@ void AddObjectWithUndo(PPCContext& ctx, const std::string& type, const std::arra
 // Pos moved, Angles turned, points moved with Pos and turned about it by the z turn
 void ApplyPlacement(PPCContext& ctx, uint32_t object, const std::array<float, 3>& move,
                     const std::array<float, 3>& turn) {
-    std::vector<XmlAttribute> attributes = Attributes(object);
+    std::vector<XmlAttribute> attributes = XmlAttributes(object);
     std::array<float, 3> pos{};
     if (!ParseVec3(Find(attributes, "Pos"), pos.data())) return;
     std::array<float, 3> angles{};
@@ -490,11 +469,11 @@ void ApplyPlacement(PPCContext& ctx, uint32_t object, const std::array<float, 3>
     float radians = turn[2] * 3.14159265f / 180.0f;
     float c = std::cos(radians);
     float s = std::sin(radians);
-    uint32_t points = ChildTagged(object, kPoints);
+    uint32_t points = XmlChild(object, kPoints);
     for (uint32_t i = 0; points && i < ChildCount(points); i++) {
         uint32_t point = ChildAt(points, i);
         std::array<float, 3> p{};
-        if (!ParseVec3(Find(Attributes(point), "Pos"), p.data())) continue;
+        if (!ParseVec3(XmlValue(point, "Pos"), p.data())) continue;
         float x = p[0] - pos[0];
         float y = p[1] - pos[1];
         std::array<float, 3> placed = {moved[0] + x * c - y * s, moved[1] + x * s + y * c, p[2] + move[2]};
@@ -534,9 +513,7 @@ void ForgetMission(PPCContext& ctx) {
 
 uint32_t MissionToSave(PPCContext& ctx, uint32_t mission_object) {
     if (!g_mission || !EnsureScratch()) return 0;
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, Method(g_mission, kNodeClone), {g_scratch + kScratchRef, g_mission});
-    uint32_t copy = R32(g_scratch + kScratchRef);
+    uint32_t copy = Clone(ctx, g_mission);
     if (!copy) return 0;
     std::vector<uint32_t> ai = TakeAiObjects(ctx, copy);
     W32(g_scratch + kScratchRef, copy);
@@ -548,9 +525,7 @@ uint32_t MissionToSave(PPCContext& ctx, uint32_t mission_object) {
 
 void AddKeptMission(PPCContext& ctx, uint32_t node) {
     if (!g_mission || !node || !EnsureScratch()) return;
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, Method(g_mission, kNodeClone), {g_scratch + kScratchRef, g_mission});
-    uint32_t copy = R32(g_scratch + kScratchRef);
+    uint32_t copy = Clone(ctx, g_mission);
     if (!copy) return;
     std::vector<uint32_t> ai = TakeAiObjects(ctx, copy);
     uint32_t objects = LastChildTagged(node, kObjects);
@@ -580,7 +555,7 @@ std::unordered_set<uint32_t> MissionEntityIds() {
     for (uint32_t i = 0; objects && i < ChildCount(objects); i++) {
         uint32_t node = ChildAt(objects, i);
         if (Tag(node) != kEntity) continue;
-        ids.insert(uint32_t(std::strtoul(Find(Attributes(node), "EntityId").c_str(), nullptr, 10)));
+        ids.insert(uint32_t(std::strtoul(XmlValue(node, "EntityId").c_str(), nullptr, 10)));
     }
     return ids;
 }
@@ -636,7 +611,7 @@ void RemoveAiObject(uint32_t object) {
 
 void SetAiPoints(uint32_t object, std::vector<std::array<float, 3>> points) {
     QueueOn(object, "Reshape", [=](PPCContext& ctx) {
-        uint32_t list = ChildTagged(object, kPoints);
+        uint32_t list = XmlChild(object, kPoints);
         if (list) RemoveChild(ctx, object, list);
         list = NewChild(ctx, object, kPoints);
         for (const auto& p : points) {
@@ -660,11 +635,11 @@ void MakeFirstOfType(uint32_t object) {
     Queue([=](PPCContext& ctx) {
         uint32_t objects = ObjectsNode();
         if (!IsAiObject(object)) return;
-        std::string type = Find(Attributes(object), "Type");
+        std::string type = XmlValue(object, "Type");
         uint32_t first = 0;
         for (uint32_t i = 0; i < ChildCount(objects) && !first; i++) {
             uint32_t node = ChildAt(objects, i);
-            if (Tag(node) == kObject && Find(Attributes(node), "Type") == type) first = node;
+            if (Tag(node) == kObject && XmlValue(node, "Type") == type) first = node;
         }
         if (!first || first == object) return;
         uint32_t from = IndexOf(objects, object);
@@ -681,7 +656,7 @@ void MakeFirstOfType(uint32_t object) {
 
 void SetAiEntities(uint32_t object, std::vector<std::string> names) {
     QueueOn(object, "Set the entities of", [=](PPCContext& ctx) {
-        uint32_t list = ChildTagged(object, kEntities);
+        uint32_t list = XmlChild(object, kEntities);
         if (list) RemoveChild(ctx, object, list);
         if (names.empty()) return;
         list = NewChild(ctx, object, kEntities);

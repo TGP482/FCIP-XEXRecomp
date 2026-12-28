@@ -74,14 +74,6 @@ constexpr std::string_view kStartLevel = "StartLevel level=";
 bool g_in_level = false;
 bool g_instant = false;  // the level change skips the loading screen's two second minimum
 
-// a custom level's campaign level, empty for a campaign level
-std::string CampaignOf(const std::string& level) {
-    for (const fcip::CustomLevel& c : fcip::FindCustomLevels()) {
-        if (c.name == level) return c.base;
-    }
-    return {};
-}
-
 // in a level the game's level change, which relaunches the title; from the menus the level starts at once
 std::string LevelCommand(const char* folder) {
     g_instant = g_in_level;
@@ -117,7 +109,7 @@ void NoteLevelStart(PPCContext& ctx, const std::string& command) {
     uint32_t manager = R32(SYM_SaveManager_pointer);
     if (!manager || R32(manager + kStorySlot)) return;
     std::string level = command.substr(kStartLevel.size(), command.find(' ', kStartLevel.size()) - kStartLevel.size());
-    std::string campaign_level = CampaignOf(level);
+    std::string campaign_level = fcip::CampaignLevelOf(level);
     if (campaign_level.empty()) campaign_level = level;
     uint32_t campaign = fcip::EvolutionLevel(campaign_level) ? kEvolution : kInstincts;
     CallGuest(ctx, SYM_SaveManager_NewStory, {manager, campaign, kNoSaving});

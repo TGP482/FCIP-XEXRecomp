@@ -12,7 +12,6 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -21,6 +20,7 @@
 #include "common/render_pass.h"
 #include "d3d/motion.h"
 #include "d3d/occlusion.h"
+#include "gpu/backend_common.h"
 #include "gpu/state.h"
 #include "gpu/xenos_format.h"
 
@@ -35,13 +35,35 @@ void WaitBuilt(std::atomic<bool>& building);
 // never hides what it could not test
 constexpr uint32_t kAllSeen = 1u << 24;
 
-// diag: a draw left out, and the time a draw waited on a shader or pipeline; logged once a second when any
-void NoteLeftOut();
-struct WaitDiag {
-    bool pipeline = false;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    ~WaitDiag();
-};
+// who hashes a texture ahead: a pool thread or, when it is wanted first, the render thread
+enum HashState : uint32_t { kHashWaiting, kHashTaken, kHashDone };
+
+// a texture's hash ahead, unless another thread took it
+template <class Texture>
+void TakeHash(Texture& tex) {
+    uint32_t waiting = kHashWaiting;
+    if (!tex.next_state.compare_exchange_strong(waiting, kHashTaken)) return;
+    tex.next_hash = GuestHash(tex.guest, tex.guest_levels);
+    tex.next_state.store(kHashDone, std::memory_order_release);
+}
+
+// where a fenced draw's upload is kept for later ones that read the same bytes
+constexpr size_t kKeptUploads = 4096;  // a power of two
+inline size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
+    uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
+    return size_t(h >> 52) & (kKeptUploads - 1);
+}
+
+// a draw's indices as the host draws them, made in src and out: byte order fixed, fans, quads and loops made lists;
+// empty when there is nothing to draw
+const std::vector<uint32_t>& ListIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo, uint32_t& min, uint32_t& max,
+                                         std::vector<uint32_t>& src, std::vector<uint32_t>& out);
+
+// the fetch constant's swizzle as the translated shaders' Swizzled reads it: 3 bits a component, 4 zero, 5 one
+inline uint32_t Swizzle(const xenos::TextureFetch& t) {
+    return uint32_t(t.swizzle[0]) | uint32_t(t.swizzle[1]) << 3 | uint32_t(t.swizzle[2]) << 6 |
+           uint32_t(t.swizzle[3]) << 9;
+}
 
 // how a draw past the volumetric fog's pass takes it, by its colour's blend factors
 uint8_t FogMode(uint32_t blend_control);

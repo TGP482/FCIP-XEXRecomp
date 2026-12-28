@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cmath>
-#include <memory>
 #include <string>
 
 #include <imgui.h>

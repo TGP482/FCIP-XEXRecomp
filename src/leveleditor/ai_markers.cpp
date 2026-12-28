@@ -6,10 +6,8 @@
 // its NameOfSpawnEntity names, within fSpawnRadius. ForbiddenArea, EnclosingArea, FenceArea and AINavigationModifier
 // are what the AI navigation graph was built from; the areas naming no entity are the mission's indoor and sound
 // areas. An anchor's other actions are drawn while it is near the camera or picked in the AI tab.
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <iterator>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -61,11 +59,6 @@ struct Lookup {
     uint32_t picked = 0;
 };
 
-template <size_t N>
-bool IsOneOf(const std::string& text, const char* const (&list)[N]) {
-    return std::find(std::begin(list), std::end(list), text) != std::end(list);
-}
-
 const float* PlaceOf(const Lookup& look, const std::string& name) {
     if (name.empty()) return nullptr;
     auto object = look.objects.find(name);
@@ -76,13 +69,6 @@ const float* PlaceOf(const Lookup& look, const std::string& name) {
     }
     auto entity = look.entities.find(name);
     return entity == look.entities.end() ? nullptr : entity->second->pos;
-}
-
-std::string ElementAttr(const XmlElement& e, const char* key) {
-    for (const XmlAttribute& a : e.attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
 }
 
 void Facing(const View& v, const AiObject& o, ImU32 colour) {
@@ -104,10 +90,10 @@ void LinkTo(const View& v, const float from[3], const Lookup& look, const std::s
 void DrawActions(const View& v, const AiObject& o, const Lookup& look, bool detailed) {
     for (size_t i = 1; i < o.elements.size(); i++) {
         const XmlElement& e = o.elements[i];
-        std::string target = ElementAttr(e, "Target");
+        std::string target = Find(e.attributes, "Target");
         if (e.tag == "Move") LinkTo(v, o.pos, look, target, kAnchorColour);
-        else if (e.tag == "Try") LinkTo(v, o.pos, look, ElementAttr(e, "OnFailAnchor"), kActionColour);
-        else if (e.tag == "SwitchToAnchor") LinkTo(v, o.pos, look, ElementAttr(e, "Name"), kAnchorColour);
+        else if (e.tag == "Try") LinkTo(v, o.pos, look, Find(e.attributes, "OnFailAnchor"), kActionColour);
+        else if (e.tag == "SwitchToAnchor") LinkTo(v, o.pos, look, Find(e.attributes, "Name"), kAnchorColour);
         else if (detailed && IsOneOf(e.tag, kTargetedActions)) LinkTo(v, o.pos, look, target, kActionColour);
     }
 }
@@ -116,7 +102,7 @@ std::string ActionList(const AiObject& o) {
     std::string text;
     for (size_t i = 1; i < o.elements.size(); i++) {
         const XmlElement& e = o.elements[i];
-        std::string target = ElementAttr(e, "Target");
+        std::string target = Find(e.attributes, "Target");
         text += "\n" + std::string(size_t(e.depth - 1) * 2, ' ') + e.tag + (target.empty() ? "" : " " + target);
     }
     return text;

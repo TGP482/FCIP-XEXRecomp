@@ -260,6 +260,13 @@ std::vector<CustomLevel> FindCustomLevels() {
     return levels;
 }
 
+std::string CampaignLevelOf(const std::string& level) {
+    for (const CustomLevel& c : FindCustomLevels()) {
+        if (c.name == level) return c.base;
+    }
+    return {};
+}
+
 bool EvolutionLevel(const std::string& level) { return !level.empty() && (level[0] == '2' || level[0] == '3'); }
 
 bool IsOwnScript(const std::string& level, const std::string& path) {

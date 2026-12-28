@@ -5,8 +5,6 @@
 // name their Target, SwitchToAnchor its Name.
 #include "leveleditor/ai_links.h"
 
-#include <iterator>
-#include <memory>
 #include <string>
 
 #include <imgui.h>
@@ -35,11 +33,6 @@ const AiObject* ObjectOf(uint32_t node) {
     return nullptr;
 }
 
-// an anchor field (FirstAnchor1, OnPlayerSeenAnchor), not a group number (AnchorGroupID)
-bool IsAnchorKey(const std::string& key) {
-    return key.find("Anchor") != std::string::npos && key.find("ID") == std::string::npos;
-}
-
 // the entity's property key set to the target's name, or cleared when it already names it
 void PropertyRow(const ViewEntity& e, const std::string& key, const Endpoint& to) {
     std::string value = PropertyOf(e, key.c_str());
@@ -63,18 +56,12 @@ bool DrawEntityToObject(const ViewEntity& e, const Endpoint& to) {
     return any;
 }
 
-std::string ElementAttr(const XmlElement& e, const char* key) {
-    for (const XmlAttribute& a : e.attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
 // the anchor's actions that go to the target, each removable
 void DrawActionsTo(const AiObject& anchor, const std::string& name) {
     for (size_t i = 1; i < anchor.elements.size(); i++) {
         const XmlElement& e = anchor.elements[i];
-        bool to = ElementAttr(e, "Target") == name || (e.tag == "SwitchToAnchor" && ElementAttr(e, "Name") == name);
+        bool to = Find(e.attributes, "Target") == name ||
+                  (e.tag == "SwitchToAnchor" && Find(e.attributes, "Name") == name);
         if (!to) continue;
         ImGui::PushID(int(i));
         if (ImGui::SmallButton("Remove")) RemoveAiChild(anchor.node, e.path);

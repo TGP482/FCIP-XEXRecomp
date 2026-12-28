@@ -32,6 +32,7 @@
 #include "common/panel_colors.h"
 #include "common/settings.h"
 #include "common/translations.h"
+#include "core/diag.h"
 #include "core/input.h"
 #include "d3d/fsr.h"
 #include "d3d/occlusion.h"
@@ -1062,8 +1063,8 @@ void InitMenu() {
     // in the pages' order
     panel::AddTab({"MOUSE AND KEYBOARD", DrawPage<kKeyboardPage>, RestorePage<kKeyboardPage>});
     panel::AddTab({"CONTROLLER", DrawPage<kControllerPage>, RestorePage<kControllerPage>});
-    // default.xex's only
-    if (g_load_level) panel::AddTab({"DEBUG", DrawPage<kDebugPage>, RestorePage<kDebugPage>});
+    // default.xex's only, in debug builds
+    if (diag::kDebug && g_load_level) panel::AddTab({"DEBUG", DrawPage<kDebugPage>, RestorePage<kDebugPage>});
 }
 
 void DrawUi(double fps) {
@@ -1106,7 +1107,9 @@ bool MenuMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
     if (mouse && g_editor_mouse) return false;
     if (CursorMessage(hwnd, msg, wp, lp, result)) return true;
     MenuMouseMessage(hwnd, msg, wp, lp);
-    bool taken = keys::Message(hwnd, msg, wp, lp) || (capturing && key_down);
+    // the SDK's captures, for debug builds only
+    bool capture_key = !diag::kDebug && msg == WM_KEYDOWN && (wp == VK_F3 || wp == VK_F4);
+    bool taken = keys::Message(hwnd, msg, wp, lp) || (capturing && key_down) || capture_key;
     if (taken) *result = 0;
     return taken;
 }

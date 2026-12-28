@@ -21,6 +21,7 @@ uint32_t XmlChild(uint32_t node, const std::string& tag);
 void SetXmlValue(PPCContext& ctx, uint32_t node, const std::string& key, const std::string& value);
 uint32_t AddXmlChild(PPCContext& ctx, uint32_t parent, const std::string& tag);  // parent keeps it
 void RemoveXmlChild(PPCContext& ctx, uint32_t parent, uint32_t child);
+uint32_t CloneXml(PPCContext& ctx, uint32_t node);  // a deep copy, referenced once
 // the mission's child tagged tag changed by change, then reload; one step of undo that puts a copy of it as it was
 // back and reloads again
 using NodeChange = std::function<void(PPCContext&, uint32_t)>;

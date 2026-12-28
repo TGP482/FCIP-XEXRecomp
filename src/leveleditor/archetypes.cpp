@@ -18,6 +18,7 @@
 #include "leveleditor/guest.h"
 #include "leveleditor/markers.h"
 #include "leveleditor/mode.h"
+#include "leveleditor/node_edit.h"
 #include "leveleditor/picking.h"
 #include "leveleditor/undo.h"
 #include "xdk/hle.h"
@@ -74,30 +75,11 @@ uint32_t ValueText(const std::string& text) { return WriteText(g_scratch + kScra
 
 std::string Tag(uint32_t node) { return GuestString(node + kNodeTag); }
 
-uint32_t ChildTagged(uint32_t node, const char* tag) {
-    for (uint32_t i = 0; i < ChildCount(node); i++) {
-        if (Tag(ChildAt(node, i)) == tag) return ChildAt(node, i);
-    }
-    return 0;
-}
-
 // the node's only attribute when it is key's, else empty: the engine takes the archetype only then
 std::string SoleAttribute(uint32_t node, const char* key) {
     uint32_t first = R32(node + kNodeAttrFirst);
     if (!first || R32(node + kNodeAttrLast) - first != kAttrBytes) return {};
     return GuestString(first + kAttrKey) == key ? GuestString(first + kAttrValue) : std::string();
-}
-
-std::string NodeAttribute(uint32_t node, const char* key) {
-    for (uint32_t a = R32(node + kNodeAttrFirst); a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
-        if (GuestString(a + kAttrKey) == key) return GuestString(a + kAttrValue);
-    }
-    return {};
-}
-
-std::string ClassOf(PPCContext& ctx, uint32_t entity) {
-    uint32_t cls = uint32_t(CallGuest(ctx, Method(entity, kEntityClassName), {entity}));
-    return cls ? ReadCString(cls) : std::string();
 }
 
 void SetAttr(PPCContext& ctx, uint32_t node, const char* key, const std::string& value) {
@@ -224,7 +206,7 @@ std::vector<std::string> ArchetypesOfClass(PPCContext& ctx, const std::string& c
     uint32_t root = library ? R32(library) : 0;
     for (uint32_t i = 0; root && i < ChildCount(root); i++) {
         uint32_t prototype = ChildAt(root, i);
-        if (NodeAttribute(prototype, kClass) == cls) names.push_back(NodeAttribute(prototype, kName));
+        if (XmlValue(prototype, kClass) == cls) names.push_back(XmlValue(prototype, kName));
     }
     std::sort(names.begin(), names.end());
     return names;
@@ -233,7 +215,7 @@ std::vector<std::string> ArchetypesOfClass(PPCContext& ctx, const std::string& c
 void SetArchetype(PPCContext& ctx, uint32_t entity, const std::string& name) {
     if (!EnsureScratch()) return;
     uint32_t prototype = FindPrototype(ctx, name);
-    uint32_t properties = prototype ? ChildTagged(prototype, kProperties) : 0;
+    uint32_t properties = prototype ? XmlChild(prototype, kProperties) : 0;
     uint32_t before = properties ? CopyTable(ctx, entity) : 0;
     if (before) {
         uint32_t id = R32(entity + kEntityId);
@@ -261,24 +243,24 @@ void SaveArchetype(PPCContext& ctx, uint32_t entity, uint32_t node) {
     auto found = g_archetypes.find(R32(entity + kEntityId));
     if (found == g_archetypes.end() || !EnsureScratch()) return;
     if (found->second.cls != ClassOf(ctx, entity)) return;
-    while (uint32_t written = ChildTagged(node, kProperties)) RemoveChild(ctx, node, written);
+    while (uint32_t written = XmlChild(node, kProperties)) RemoveChild(ctx, node, written);
     if (uint32_t properties = NewChild(ctx, node, kProperties)) SetAttr(ctx, properties, kArchetypeKey, found->second.name);
     if (uint32_t local = NewChild(ctx, node, kLocalProperties)) WriteTable(ctx, entity, local);
 }
 
 void AddSavedPrototypes(PPCContext& ctx, uint32_t mission) {
-    uint32_t objects = ChildTagged(mission, kObjects);
+    uint32_t objects = XmlChild(mission, kObjects);
     if (!objects || !EnsureScratch()) return;
-    uint32_t library = ChildTagged(mission, kLibrary);
+    uint32_t library = XmlChild(mission, kLibrary);
     if (!library) library = NewChild(ctx, mission, kLibrary);
     if (!library) return;
     std::set<std::string> kept;
     for (uint32_t i = 0; i < ChildCount(library); i++) {
         uint32_t prototype = ChildAt(library, i);
-        if (Tag(prototype) == kPrototype) kept.insert(NodeAttribute(prototype, kName));
+        if (Tag(prototype) == kPrototype) kept.insert(XmlValue(prototype, kName));
     }
     for (uint32_t i = 0; i < ChildCount(objects); i++) {
-        uint32_t properties = ChildTagged(ChildAt(objects, i), kProperties);
+        uint32_t properties = XmlChild(ChildAt(objects, i), kProperties);
         std::string name = properties ? SoleAttribute(properties, kArchetypeKey) : std::string();
         if (!name.empty() && kept.insert(name).second) AddPrototype(ctx, library, name);
     }
@@ -293,7 +275,7 @@ PPC_FUNC(sub_8229F090) {
     if (!fcip::editor::g_solo) return __imp__sub_8229F090(ctx, base);
     uint32_t entity = uint32_t(ctx.r[4]);
     uint32_t node = R32(uint32_t(ctx.r[5]));
-    uint32_t properties = node ? ChildTagged(node, kProperties) : 0;
+    uint32_t properties = node ? XmlChild(node, kProperties) : 0;
     std::string name = properties ? SoleAttribute(properties, kArchetypeKey) : std::string();
     uint32_t id = R32(entity + kEntityId);
     if (name.empty()) {

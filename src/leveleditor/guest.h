@@ -92,6 +92,15 @@ inline std::string GuestString(uint32_t str) {
     return kernel::ReadCString(text);
 }
 
+inline std::string ClassOf(PPCContext& ctx, uint32_t entity) {
+    uint32_t cls = uint32_t(kernel::CallGuest(ctx, Method(entity, kEntityClassName), {entity}));
+    return cls ? kernel::ReadCString(cls) : std::string();
+}
+
+inline void ReadVec(uint32_t at, float out[3]) {
+    for (uint32_t i = 0; i < 3; i++) out[i] = GF(at + i * 4);
+}
+
 // a C string into guest memory, cut to fit
 inline uint32_t WriteText(uint32_t at, const std::string& text, uint32_t bytes) {
     size_t n = std::min<size_t>(text.size(), bytes - 1);

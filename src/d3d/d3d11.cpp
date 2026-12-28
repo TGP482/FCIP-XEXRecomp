@@ -164,12 +164,6 @@ D3D11_TEXTURE_ADDRESS_MODE AddressMode(uint32_t clamp) {
     }
 }
 
-// the fetch constant's swizzle as the translated shaders' Swizzled reads it: 3 bits a component, 4 zero, 5 one
-uint32_t Swizzle(const xenos::TextureFetch& t) {
-    return uint32_t(t.swizzle[0]) | uint32_t(t.swizzle[1]) << 3 | uint32_t(t.swizzle[2]) << 6 |
-           uint32_t(t.swizzle[3]) << 9;
-}
-
 // where the title's Direct3D put a render target in EDRAM
 struct Edram {
     uint32_t base = 0;    // EDRAM tile
@@ -222,9 +216,6 @@ struct Texture {
     Texture* swap = nullptr;
     ComPtr<ID3D11ShaderResourceView> views[3];  // as a 2D, 3D or cube fetch reads it
 };
-
-// who hashes a texture ahead: a pool thread or, when it is wanted first, the render thread
-enum HashState : uint32_t { kHashWaiting, kHashTaken, kHashDone };
 
 // a resolve's copy, read in place of the guest texture at its address
 struct Resolved {
@@ -300,7 +291,6 @@ struct Alloc {
 
 // Fenced draws read guest memory the title leaves alone until a fence past them passes, so what a fenced draw
 // uploaded is used again by later ones until a fence passes or the ring starts over (an epoch)
-constexpr size_t kKeptUploads = 4096;  // a power of two
 
 struct KeptVertices {
     const uint8_t* data = nullptr;
@@ -319,90 +309,6 @@ struct KeptIndices {
     uint32_t min = 0;
     uint32_t max = 0;
 };
-
-size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
-    uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
-    return size_t(h >> 52) & (kKeptUploads - 1);
-}
-
-// the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
-// multisampled, then a colour matrix in blind with swz.y; blit samples with taps per axis, gamma encoding when asked;
-// clear_depth writes p.colour.x as depth
-const char* kPassHlsl = R"(
-cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 blind[3]; };
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2(id & 1, id >> 1);
-    o.p = float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1);
-    o.uv = rect.xy + t * rect.zw;
-    return o;
-}
-float4 Swizzle(float4 v) {
-    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
-    uint m = swz.x;
-    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
-}
-#if MS
-Texture2DMS<float4> img : register(t0);
-#else
-Texture2D<float4> img : register(t0);
-SamplerState ls : register(s0);
-#endif
-#if FILTER
-// the title's gamma ramp, read between its 256 entries
-Texture2D<float4> ramp : register(t1);
-float3 Ramp(float3 c) {
-    float3 u = (saturate(c) * 255 + 0.5) / 256;
-    float r = ramp.SampleLevel(ls, float2(u.r, 0.5), 0).r;
-    float g = ramp.SampleLevel(ls, float2(u.g, 0.5), 0).g;
-    float b = ramp.SampleLevel(ls, float2(u.b, 0.5), 0).b;
-    return float3(r, g, b);
-}
-#endif
-float4 resolve(O i) : SV_Target {
-    int2 at = int2(i.uv);
-#if MS
-    float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
-#elif FILTER
-    float2 size;
-    img.GetDimensions(size.x, size.y);
-    float4 c = img.SampleLevel(ls, i.uv / size, 0);
-#else
-    float4 c = img.Load(int3(at, 0));
-#endif
-    c = opts.y != 0 ? c.xxxx : c;
-    c.rgb *= opts.z != 0 ? opts.z : 1;
-    c *= opts.w != 0 ? opts.w : 1;
-    c = Swizzle(c);
-#if FILTER
-    if (swz.z != 0) c.rgb = Ramp(c.rgb);
-#endif
-    // the matrix applies to linear colour
-    if (swz.y != 0) {
-        float3x3 m = float3x3(blind[0].xyz, blind[1].xyz, blind[2].xyz);
-        c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
-    }
-    return c;
-}
-#if !MS
-float4 blit(O i) : SV_Target {
-    int n = max(int(opts.z), 1);
-    float2 px = fwidth(i.uv);
-    float4 c = 0;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
-    c /= n * n;
-    c.rgb *= opts.w;
-    float3 l = saturate(c.rgb);
-    if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
-}
-#endif
-float clear_depth(O i) : SV_Depth { return colour.x; }
-)";
 
 // b0 of kPassHlsl
 struct PassConstants {
@@ -473,7 +379,6 @@ void LogPerf() {
     p = Perf{};
 }
 
-void TakeHash(Texture& tex);
 
 class D3D11Backend final : public Backend {
 public:
@@ -1307,7 +1212,6 @@ Variant* D3D11Backend::EnsureVariant(Shader* s, const ShaderOptions& opt, bool w
     if (last.variant->building.load(std::memory_order_acquire)) {
         Want(last.variant->wanted);
         if (!wait) return nullptr;
-        WaitDiag diag;  // diag
         WaitBuilt(last.variant->building);
     }
     return last.variant->dxbc.empty() ? nullptr : last.variant;
@@ -1323,7 +1227,6 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt, bool wai
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
     if (wait) {
-        WaitDiag diag;  // diag
         BuildVariant(*v, hlsl, profile);
     } else {
         v->building = true;
@@ -1674,14 +1577,6 @@ void D3D11Backend::CheckBytes(Texture& tex, const xenos::TextureFetch& t, const 
     tex.pack_gen = 0;
 }
 
-// a texture's hash ahead, unless another thread took it
-void TakeHash(Texture& tex) {
-    uint32_t waiting = kHashWaiting;
-    if (!tex.next_state.compare_exchange_strong(waiting, kHashTaken)) return;
-    tex.next_hash = GuestHash(tex.guest, tex.guest_levels);
-    tex.next_state.store(kHashDone, std::memory_order_release);
-}
-
 // the hash ahead of a texture the render thread wants now: hashed here, or waited for if a pool thread is on it
 uint64_t D3D11Backend::NextHash(Texture& tex) {
     TakeHash(tex);
@@ -1905,61 +1800,9 @@ bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo
                                  uint32_t& max) {
     count = a.count;
     if (a.indices && DirectTopology(a.prim, topo)) return count && UploadDirectIndices(a, min, max);
-    std::vector<uint32_t>& src = index_src_;
-    src.resize(a.count);
-    if (a.indices && a.index32) {
-        std::memcpy(src.data(), a.indices, size_t(a.count) * 4);
-        xenos::SwapEndian(reinterpret_cast<uint8_t*>(src.data()), size_t(a.count) * 4, xenos::Endian(a.index_endian));
-    } else if (a.indices) {
-        // of the swaps only 8 in 16 stays within a 16 bit index
-        bool swap = xenos::Endian(a.index_endian) == xenos::Endian::Swap8In16;
-        for (uint32_t i = 0; i < a.count; i++) {
-            uint16_t v;
-            std::memcpy(&v, a.indices + i * 2, 2);
-            if (swap) v = __builtin_bswap16(v);
-            src[i] = v == 0xFFFF ? 0xFFFFFFFF : v;  // strip cut as the host's 32 bit cut value
-        }
-    } else {
-        for (uint32_t i = 0; i < a.count; i++) src[i] = a.start + i;
-    }
-    std::vector<uint32_t>& out = index_out_;
-    out.clear();
-    switch (a.prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
-        case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
-        case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
-        case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
-        case kPrimLineLoop:
-            topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
-            if (!src.empty()) src.push_back(src[0]);
-            break;
-        case kPrimTriangleFan:
-            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            for (uint32_t i = 1; i + 1 < src.size(); i++) out.insert(out.end(), {src[0], src[i], src[i + 1]});
-            break;
-        case kPrimQuadList:
-            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            for (uint32_t i = 0; i + 3 < src.size(); i += 4) {
-                out.insert(out.end(), {src[i], src[i + 1], src[i + 2], src[i], src[i + 2], src[i + 3]});
-            }
-            break;
-        case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; break;
-        default:
-            static bool logged = false;
-            if (!std::exchange(logged, true)) LOGR("D3D11: primitive type %u left out", a.prim);
-            return false;
-    }
-    const std::vector<uint32_t>& list = out.empty() ? src : out;
+    const std::vector<uint32_t>& list = ListIndices(a, topo, min, max, index_src_, index_out_);
     count = uint32_t(list.size());
     if (!count) return false;
-    min = UINT32_MAX;
-    max = 0;
-    for (uint32_t v : list) {
-        if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
-        min = std::min(min, v);
-        max = std::max(max, v);
-    }
-    if (min > max) return false;
     Alloc ib = Upload(data_, uint32_t(list.size() * 4), 4);
     if (!ib.cpu) return false;
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
@@ -3522,7 +3365,7 @@ void D3D11Backend::CapShader(const Shader* sh, const ShaderOptions& opt, const V
 // Queries
 
 void D3D11Backend::LeftOut() {
-    NoteLeftOut();  // diag
+    fcip::g_left_out++;
     for (uint32_t q = 0; q < kQuerySlots; q++) missed_[q] |= open_[q];
 }
 

@@ -3,12 +3,10 @@
 // its own version is ready: it never waits and never vanishes. The plainest versions are built first.
 #include "game/lit_objects.h"
 
-#include <chrono>  // diag
 #include <unordered_set>
 
 #include "common/render_pass.h"
 #include "common/settings.h"
-#include "core/log.h"  // diag
 #include "d3d/first_view.h"
 #include "d3d/shader_archive.h"
 #include "kernel/memory.h"
@@ -142,21 +140,13 @@ PPC_FUNC(GUEST(Technique_Bind)) {
     Bind(ctx, base, shaders, technique, want);
 }
 
-// diag
-static void Timed(PPCFunc* compile, PPCContext& ctx, uint8_t* base) {
-    auto start = std::chrono::steady_clock::now();
-    compile(ctx, base);
-    LOGR("game compiled a shader itself in %.0f ms",
-         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-}
-
 // the game's own compiler, for a version shaders.dat lacks: slow, so never for a version only tried
 PPC_FUNC(GUEST(Shader_CompileVertex)) {
     if (t_trying) t_missing = true;
-    else Timed(GUEST_ORIG(Shader_CompileVertex), ctx, base);
+    else GUEST_ORIG(Shader_CompileVertex)(ctx, base);
 }
 
 PPC_FUNC(GUEST(Shader_CompilePixel)) {
     if (t_trying) t_missing = true;
-    else Timed(GUEST_ORIG(Shader_CompilePixel), ctx, base);
+    else GUEST_ORIG(Shader_CompilePixel)(ctx, base);
 }

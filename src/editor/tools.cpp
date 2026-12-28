@@ -13,6 +13,7 @@
 #include <iterator>
 #include <mutex>
 
+#include "common/guest_memory.h"
 #include "common/hud_position.h"
 #include "common/input.h"
 #include "common/keys.h"
@@ -208,12 +209,6 @@ int g_environment_row = -1;  // the row the last change was to
 void Queue(Command c) {
     std::lock_guard lock(g_lock);
     g_commands.push_back(c);
-}
-
-void WF(uint32_t at, float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, sizeof(bits));
-    W32(at, bits);
 }
 
 double GD(uint32_t at) {

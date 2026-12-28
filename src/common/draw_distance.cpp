@@ -6,9 +6,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 
 #include "common/aspect.h"
+#include "common/guest_memory.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
 #include "xdk/hle.h"
@@ -33,14 +33,6 @@ constexpr uint32_t kObjViewDistRatio = 0xF8;
 constexpr uint32_t kObjSpriteSwitchRatio = 0xFC;
 constexpr uint32_t kStockShadowSide = 1344;
 constexpr float kSectorSize = 64.0f;
-
-bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
-
-void WF(uint32_t addr, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(addr, raw);
-}
 
 // the game's own value, remembered so the multiplier applies to stock
 struct Field {

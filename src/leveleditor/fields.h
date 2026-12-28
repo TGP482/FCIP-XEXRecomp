@@ -9,6 +9,9 @@ namespace fcip::editor {
 // Colour is "r,g,b" from 0 to 1, Colour255 from 0 to 255
 enum class FieldKind { Text, Bool, Int, Float, Colour, Colour255, Vector, Vector2 };
 
+// a panel's section title, and a value's label with the value placed width font heights in
+void Heading(const char* text);
+void Row(const char* label, float width);
 // true once an edit ends, with the value to keep in out; the value given shows until then
 bool DrawField(const char* id, FieldKind kind, const std::string& value, std::string& out);
 // the widget a script property takes by the type its name starts with (bEnabled, fSpeed, iSoundType, nGroupID,

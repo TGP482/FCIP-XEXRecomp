@@ -21,6 +21,7 @@
 #include "leveleditor/fields.h"
 #include "leveleditor/guest.h"
 #include "leveleditor/mission.h"
+#include "leveleditor/node_edit.h"
 #include "leveleditor/property_lists.h"
 #include "leveleditor/undo.h"
 #include "xdk/hle.h"
@@ -50,18 +51,13 @@ constexpr const char* kAxes[] = {"X", "Y", "Z"};
 constexpr uint32_t kEngineTerrain = 0x364;
 constexpr uint32_t kTerrainWaterLevel = 0xA4;
 
-// guest scratch: two texts for node calls, then SetDetailTextures' name, texture and grass densities
-constexpr uint32_t kScratchKey = 0x000;
-constexpr uint32_t kScratchKeyBytes = 0x40;
-constexpr uint32_t kScratchValue = 0x040;
-constexpr uint32_t kScratchValueBytes = 0x100;
-constexpr uint32_t kScratchName = 0x140;
+// guest scratch: SetDetailTextures' name, texture and grass densities
+constexpr uint32_t kScratchName = 0x000;
 constexpr uint32_t kScratchNameBytes = 0x40;
-constexpr uint32_t kScratchTexture = 0x180;
+constexpr uint32_t kScratchTexture = 0x040;
 constexpr uint32_t kScratchTextureBytes = 0x100;
-constexpr uint32_t kScratchDensities = 0x280;
-constexpr uint32_t kScratchRef = 0x2A0;
-constexpr uint32_t kScratchBytes = 0x2A4;
+constexpr uint32_t kScratchDensities = 0x140;
+constexpr uint32_t kScratchBytes = 0x160;
 
 using Edit = std::function<void(PPCContext&)>;
 
@@ -90,25 +86,6 @@ bool EnsureScratch() {
     return g_scratch != 0;
 }
 
-uint32_t KeyText(const std::string& text) { return WriteText(g_scratch + kScratchKey, text, kScratchKeyBytes); }
-uint32_t ValueText(const std::string& text) { return WriteText(g_scratch + kScratchValue, text, kScratchValueBytes); }
-
-std::vector<XmlAttribute> Attributes(uint32_t node) {
-    std::vector<XmlAttribute> out;
-    if (!node) return out;
-    for (uint32_t a = R32(node + kNodeAttrFirst); a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
-        out.push_back({GuestString(a + kAttrKey), GuestString(a + kAttrValue)});
-    }
-    return out;
-}
-
-std::string Find(const std::vector<XmlAttribute>& attributes, const std::string& key) {
-    for (const XmlAttribute& a : attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
 bool Has(const std::vector<XmlAttribute>& attributes, const std::string& key) {
     for (const XmlAttribute& a : attributes) {
         if (a.key == key) return true;
@@ -116,15 +93,8 @@ bool Has(const std::vector<XmlAttribute>& attributes, const std::string& key) {
     return false;
 }
 
-uint32_t ChildTagged(uint32_t node, const char* tag) {
-    for (uint32_t i = 0; node && i < ChildCount(node); i++) {
-        if (GuestString(ChildAt(node, i) + kNodeTag) == tag) return ChildAt(node, i);
-    }
-    return 0;
-}
-
-uint32_t InfoNode() { return ChildTagged(KeptLevelData(), kLevelInfo); }
-uint32_t SurfacesNode() { return ChildTagged(KeptLevelData(), kSurfaceTypes); }
+uint32_t InfoNode() { return XmlChild(KeptLevelData(), kLevelInfo); }
+uint32_t SurfacesNode() { return XmlChild(KeptLevelData(), kSurfaceTypes); }
 
 uint32_t SurfaceAt(int index) {
     uint32_t surfaces = SurfacesNode();
@@ -137,16 +107,12 @@ uint32_t Terrain() {
     return engine ? R32(engine + kEngineTerrain) : 0;
 }
 
-void SetAttr(PPCContext& ctx, uint32_t node, const std::string& key, const std::string& value) {
-    CallGuest(ctx, Method(node, kNodeSetAttr), {node, KeyText(key), ValueText(value)});
-}
-
 // the engine takes a surface type as 823611F8 loads it, which skips one without a texture, a name or both scales
 void ApplySurface(PPCContext& ctx, int index) {
     uint32_t node = SurfaceAt(index);
     uint32_t terrain = Terrain();
     if (!node || !terrain) return;
-    std::vector<XmlAttribute> attributes = Attributes(node);
+    std::vector<XmlAttribute> attributes = XmlAttributes(node);
     std::string texture = Find(attributes, kDetailTexture);
     std::string name = Find(attributes, kName);
     if (texture.empty() || name.empty() || !Has(attributes, kScaleX) || !Has(attributes, kScaleY)) return;
@@ -175,7 +141,7 @@ void ApplySurface(PPCContext& ctx, int index) {
 void ApplyWater() {
     uint32_t terrain = Terrain();
     if (!terrain) return;
-    float level = std::strtof(Find(Attributes(InfoNode()), kWaterLevel).c_str(), nullptr);
+    float level = std::strtof(XmlValue(InfoNode(), kWaterLevel).c_str(), nullptr);
     W32(terrain + kTerrainWaterLevel, std::bit_cast<uint32_t>(level));
 }
 
@@ -183,8 +149,8 @@ void ApplyWater() {
 void SetValue(PPCContext& ctx, int surface, const std::string& key, const std::string& value, bool undoable) {
     uint32_t node = surface < 0 ? InfoNode() : SurfaceAt(surface);
     if (!node) return;
-    std::string old = Find(Attributes(node), key);
-    SetAttr(ctx, node, key, value);
+    std::string old = XmlValue(node, key);
+    SetXmlValue(ctx, node, key, value);
     if (surface < 0) ApplyWater();
     else ApplySurface(ctx, surface);
     g_stale = true;
@@ -193,33 +159,24 @@ void SetValue(PPCContext& ctx, int surface, const std::string& key, const std::s
     PushUndo(ctx, "Set " + key, [=](PPCContext& ctx) { SetValue(ctx, surface, key, old, false); });
 }
 
-void RemoveChild(PPCContext& ctx, uint32_t parent, uint32_t child) {
-    CallGuest(ctx, Method(child, kNodeAddRef), {child});
-    W32(g_scratch + kScratchRef, child);
-    CallGuest(ctx, Method(parent, kNodeRemoveChild), {parent, g_scratch + kScratchRef});
-}
-
 // a copy of the last surface type under a new name, given to the engine as the next layer; undo takes the node away,
 // the engine's layer stays loaded until the level opens again
 void AddSurface(PPCContext& ctx) {
     uint32_t surfaces = SurfacesNode();
     uint32_t count = surfaces ? ChildCount(surfaces) : 0;
     if (!surfaces || count >= uint32_t(kMaxSurfaces)) return;
-    std::vector<XmlAttribute> attributes = Attributes(count ? ChildAt(surfaces, count - 1) : 0);
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, Method(surfaces, kNodeNewChild), {g_scratch + kScratchRef, surfaces, KeyText(kSurfaceType)});
-    uint32_t added = R32(g_scratch + kScratchRef);
+    std::vector<XmlAttribute> attributes = XmlAttributes(count ? ChildAt(surfaces, count - 1) : 0);
+    uint32_t added = AddXmlChild(ctx, surfaces, kSurfaceType);
     if (!added) return;
-    CallGuest(ctx, Method(added, kNodeRelease), {added});
-    for (const XmlAttribute& a : attributes) SetAttr(ctx, added, a.key, a.value);
-    SetAttr(ctx, added, kName, "Surface" + std::to_string(count));
+    for (const XmlAttribute& a : attributes) SetXmlValue(ctx, added, a.key, a.value);
+    SetXmlValue(ctx, added, kName, "Surface" + std::to_string(count));
     ApplySurface(ctx, int(count));
     g_stale = true;
     NoteMapChanged();
     PushUndo(ctx, "Add a surface type", [surfaces, added](PPCContext& ctx) {
         if (SurfacesNode() != surfaces || ChildCount(surfaces) == 0) return;
         if (ChildAt(surfaces, ChildCount(surfaces) - 1) != added) return;
-        RemoveChild(ctx, surfaces, added);
+        RemoveXmlChild(ctx, surfaces, added);
         g_stale = true;
     });
 }
@@ -228,10 +185,10 @@ Snapshot ReadLevelData() {
     Snapshot s;
     uint32_t surfaces = SurfacesNode();
     s.kept = surfaces != 0;
-    s.info = Attributes(InfoNode());
+    s.info = XmlAttributes(InfoNode());
     s.water = Find(s.info, kWaterLevel);
     for (uint32_t i = 0; surfaces && i < ChildCount(surfaces); i++) {
-        s.surfaces.push_back(Attributes(ChildAt(surfaces, i)));
+        s.surfaces.push_back(XmlAttributes(ChildAt(surfaces, i)));
     }
     return s;
 }
@@ -252,21 +209,14 @@ void QueueValue(int surface, const char* key, std::string value) {
     Queue([=](PPCContext& ctx) { SetValue(ctx, surface, key, value, true); });
 }
 
-void Row(const char* label) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(ImGui::GetFontSize() * 10);
-    ImGui::SetNextItemWidth(-1);
-}
-
 void ValueRow(int surface, const std::vector<XmlAttribute>& attributes, const char* key, FieldKind kind) {
-    Row(key);
+    Row(key, 10);
     std::string edited;
     if (DrawField(key, kind, Find(attributes, key), edited)) QueueValue(surface, key, edited);
 }
 
 void AxisRow(int surface, const std::vector<XmlAttribute>& attributes) {
-    Row(kProjAxis);
+    Row(kProjAxis, 10);
     std::string axis = Find(attributes, kProjAxis);
     if (!ImGui::BeginCombo("##axis", axis.c_str())) return;
     for (const char* a : kAxes) {
@@ -280,7 +230,7 @@ void DrawSurface(int index, const std::vector<XmlAttribute>& attributes) {
     if (!ImGui::CollapsingHeader(title.c_str())) return;
     ImGui::PushID(index);
     ValueRow(index, attributes, kName, FieldKind::Text);
-    Row(kDetailTexture);
+    Row(kDetailTexture, 10);
     std::string edited;
     if (DrawPicker(kDetailTexture, kDetailTextures, Find(attributes, kDetailTexture), edited)) {
         QueueValue(index, kDetailTexture, edited);
@@ -295,13 +245,6 @@ void DrawSurface(int index, const std::vector<XmlAttribute>& attributes) {
         ValueRow(index, attributes, key.c_str(), FieldKind::Float);
     }
     ImGui::PopID();
-}
-
-void Heading(const char* text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, fcip::kHeading);
-    ImGui::TextUnformatted(text);
-    ImGui::PopStyleColor();
-    ImGui::Separator();
 }
 
 }  // namespace
@@ -332,7 +275,7 @@ void fcip::editor::SetLevelInfoValue(const std::string& key, const std::string& 
     Queue([=](PPCContext& ctx) { SetValue(ctx, -1, key, value, true); });
 }
 
-std::string fcip::editor::KeptLevelInfo(const std::string& key) { return Find(Attributes(InfoNode()), key); }
+std::string fcip::editor::KeptLevelInfo(const std::string& key) { return XmlValue(InfoNode(), key); }
 
 void fcip::editor::DrawLevelPanel() {
     RefreshView();

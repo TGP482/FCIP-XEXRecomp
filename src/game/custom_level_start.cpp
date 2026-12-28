@@ -99,13 +99,6 @@ bool RunOwnScript(PPCContext& ctx, uint32_t scripts) {
     return ran;
 }
 
-std::string CampaignOf(const std::string& level) {
-    for (const fcip::CustomLevel& c : fcip::FindCustomLevels()) {
-        if (c.name == level) return c.base;
-    }
-    return {};
-}
-
 // the custom level after level, empty after the last
 std::string NextLevel(const std::string& level) {
     std::vector<fcip::CustomLevel> levels = fcip::FindCustomLevels();
@@ -162,13 +155,13 @@ std::string RouteLevelCommand(const std::string& command, bool ours) {
     bool in_level = !keyed || command.starts_with("FadeOut") || command.starts_with("Restart");
     // the next level start takes it, whichever it is; LOAD A MAP's custom levels keep their own
     std::string first = TakeStart();
-    if (!first.empty() && !continuing && !in_level && CampaignOf(level).empty()) {
+    if (!first.empty() && !continuing && !in_level && fcip::CampaignLevelOf(level).empty()) {
         target = first;
-    } else if (in_level && !ours && !g_running.empty() && CampaignOf(level).empty()) {
+    } else if (in_level && !ours && !g_running.empty() && fcip::CampaignLevelOf(level).empty()) {
         target = NextLevel(g_running);
         if (target.empty()) return kLastLevelEnd;
     }
-    if (CampaignOf(target).empty()) return {};
+    if (fcip::CampaignLevelOf(target).empty()) return {};
     std::string routed = keyed ? WithValue(command, "level=", target) : "FadeOutRestartStartLevel level=" + target;
     routed = WithValue(routed, "mission=", kCustomMission);
     if (routed == command) return {};
@@ -188,7 +181,7 @@ PPC_EXTERN_FUNC(GUEST_ORIG(File_Exists));
 // level's assets
 PPC_FUNC(GUEST(Streaming_OpenLevelPack)) {
     std::string level = ReadCString(uint32_t(ctx.r[4]));
-    std::string campaign = uint32_t(ctx.r[5]) ? std::string() : CampaignOf(level);
+    std::string campaign = uint32_t(ctx.r[5]) ? std::string() : fcip::CampaignLevelOf(level);
     g_running = campaign.empty() ? std::string() : level;
     g_own_ran = false;
     if (!campaign.empty()) {

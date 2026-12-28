@@ -38,14 +38,6 @@ float FloatOf(const ViewEntity& e, const char* key, float fallback) {
     return text.empty() ? fallback : std::strtof(text.c_str(), nullptr);
 }
 
-template <size_t N>
-bool IsOneOf(const std::string& text, const char* const (&list)[N]) {
-    for (const char* item : list) {
-        if (text == item) return true;
-    }
-    return false;
-}
-
 std::string SoundEvents(const ViewEntity& e) {
     std::string text;
     for (const XmlAttribute& a : e.properties) {

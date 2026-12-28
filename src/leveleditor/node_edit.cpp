@@ -39,13 +39,6 @@ void Release(PPCContext& ctx, uint32_t node) {
     CallGuest(ctx, fcip::editor::Method(node, fcip::editor::kNodeRelease), {node});
 }
 
-// a deep copy, referenced once
-uint32_t Clone(PPCContext& ctx, uint32_t node) {
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, fcip::editor::Method(node, fcip::editor::kNodeClone), {g_scratch + kScratchRef, node});
-    return R32(g_scratch + kScratchRef);
-}
-
 }  // namespace
 
 namespace fcip::editor {
@@ -60,8 +53,8 @@ std::vector<XmlAttribute> XmlAttributes(uint32_t node) {
 }
 
 std::string XmlValue(uint32_t node, const std::string& key) {
-    for (const XmlAttribute& a : XmlAttributes(node)) {
-        if (a.key == key) return a.value;
+    for (uint32_t a = node ? R32(node + kNodeAttrFirst) : 0; a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
+        if (GuestString(a + kAttrKey) == key) return GuestString(a + kAttrValue);
     }
     return {};
 }
@@ -94,11 +87,18 @@ void RemoveXmlChild(PPCContext& ctx, uint32_t parent, uint32_t child) {
     CallGuest(ctx, Method(parent, kNodeRemoveChild), {parent, g_scratch + kScratchRef});
 }
 
+uint32_t CloneXml(PPCContext& ctx, uint32_t node) {
+    if (!EnsureScratch()) return 0;
+    W32(g_scratch + kScratchRef, 0);
+    CallGuest(ctx, Method(node, kNodeClone), {g_scratch + kScratchRef, node});
+    return R32(g_scratch + kScratchRef);
+}
+
 void EditMissionNode(PPCContext& ctx, const std::string& tag, const std::string& label, const NodeChange& change,
                      const std::function<void(PPCContext&)>& reload) {
     uint32_t node = XmlChild(KeptMission(), tag);
-    if (!node || !EnsureScratch()) return;
-    uint32_t before = Clone(ctx, node);
+    if (!node) return;
+    uint32_t before = CloneXml(ctx, node);
     if (!before) return;
     change(ctx, node);
     if (reload) reload(ctx);

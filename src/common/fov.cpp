@@ -5,10 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstring>
 
 #include "common/aspect.h"
 #include "common/fov.h"
+#include "common/guest_memory.h"
 #include "common/input.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
@@ -41,14 +41,6 @@ constexpr double kBlendSeconds = 0.5;
 std::atomic<float> g_cutscene{0.0f};  // 0 in play, 1 in a cutscene, between the two while the view eases
 thread_local bool g_light_cameras = false;  // the shadow map loop's light cameras keep their own cone
 thread_local double g_real_aspect = 0.0;    // while the camera update runs with a patched one
-
-void WF(uint32_t addr, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(addr, raw);
-}
-
-bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
 
 // from the user's angle to the cutscene's own
 double Eased(double user, double own) {

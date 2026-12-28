@@ -135,6 +135,16 @@ constexpr VkDeviceSize kCbRange[kDrawBuffers] = {kConstBytes, 256, 512, 512, kCo
 static_assert(sizeof(FlowConstants) <= 256 && sizeof(DrawConstants) <= 512 && 32 * sizeof(VertexFetchConstant) <= 512);
 static_assert(sizeof(MotionConstants) <= 256);
 
+VkPrimitiveTopology Vk(D3D_PRIMITIVE_TOPOLOGY t) {
+    switch (t) {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+}
+
 VkFormat Vk(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -268,12 +278,6 @@ VkComponentSwizzle Component(uint8_t s) {
         case 4: return VK_COMPONENT_SWIZZLE_ZERO;
         default: return VK_COMPONENT_SWIZZLE_ONE;
     }
-}
-
-// as kPassHlsl's Swizzle reads it: 3 bits a component
-uint32_t Swizzle(const xenos::TextureFetch& t) {
-    return uint32_t(t.swizzle[0]) | uint32_t(t.swizzle[1]) << 3 | uint32_t(t.swizzle[2]) << 6 |
-           uint32_t(t.swizzle[3]) << 9;
 }
 
 VkComponentMapping Mapping(uint32_t swizzle) {
@@ -549,9 +553,6 @@ struct Texture {
     Texture* swap = nullptr;
 };
 
-// who hashes a texture ahead: a pool thread or, when it is wanted first, the render thread
-enum HashState : uint32_t { kHashWaiting, kHashTaken, kHashDone };
-
 // a resolve's copy, read in place of the guest texture at its address
 struct Resolved {
     Image img;  // 2D, or a cube of its six faces
@@ -622,7 +623,6 @@ struct ChunkRing {
 
 // Fenced draws read guest memory the title leaves alone until a fence past them passes, so what a fenced draw
 // uploaded is used again by later ones until a fence passes or the data moves to another chunk (an epoch)
-constexpr size_t kKeptUploads = 4096;  // a power of two
 
 struct KeptVertices {
     const uint8_t* data = nullptr;
@@ -641,88 +641,6 @@ struct KeptIndices {
     uint32_t min = 0;
     uint32_t max = 0;
 };
-
-size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
-    uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
-    return size_t(h >> 52) & (kKeptUploads - 1);
-}
-
-// the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
-// multisampled, then a colour matrix in blind with swz.y; blit samples with taps per axis, gamma encoding when asked
-const char* kPassHlsl = R"(
-cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 blind[3]; };
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2(id & 1, id >> 1);
-    o.p = float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1);
-    o.uv = rect.xy + t * rect.zw;
-    return o;
-}
-float4 Swizzle(float4 v) {
-    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
-    uint m = swz.x;
-    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
-}
-#if MS
-Texture2DMS<float4> img : register(t0);
-#else
-Texture2D<float4> img : register(t0);
-SamplerState ls : register(s0);
-#endif
-#if FILTER
-// the title's gamma ramp, read between its 256 entries
-Texture2D<float4> ramp : register(t1);
-float3 Ramp(float3 c) {
-    float3 u = (saturate(c) * 255 + 0.5) / 256;
-    float r = ramp.SampleLevel(ls, float2(u.r, 0.5), 0).r;
-    float g = ramp.SampleLevel(ls, float2(u.g, 0.5), 0).g;
-    float b = ramp.SampleLevel(ls, float2(u.b, 0.5), 0).b;
-    return float3(r, g, b);
-}
-#endif
-float4 resolve(O i) : SV_Target {
-    int2 at = int2(i.uv);
-#if MS
-    float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
-#elif FILTER
-    float2 size;
-    img.GetDimensions(size.x, size.y);
-    float4 c = img.SampleLevel(ls, i.uv / size, 0);
-#else
-    float4 c = img.Load(int3(at, 0));
-#endif
-    c = opts.y != 0 ? c.xxxx : c;
-    c.rgb *= opts.z != 0 ? opts.z : 1;
-    c *= opts.w != 0 ? opts.w : 1;
-    c = Swizzle(c);
-#if FILTER
-    if (swz.z != 0) c.rgb = Ramp(c.rgb);
-#endif
-    // the matrix applies to linear colour
-    if (swz.y != 0) {
-        float3x3 m = float3x3(blind[0].xyz, blind[1].xyz, blind[2].xyz);
-        c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
-    }
-    return c;
-}
-#if !MS
-float4 blit(O i) : SV_Target {
-    int n = max(int(opts.z), 1);
-    float2 px = fwidth(i.uv);
-    float4 c = 0;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
-    c /= n * n;
-    c.rgb *= opts.w;
-    float3 l = saturate(c.rgb);
-    if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
-}
-#endif
-)";
 
 // b0 of kPassHlsl
 struct PassConstants {
@@ -866,7 +784,6 @@ Use UseOf(VkImageLayout l, bool depth) {
     }
 }
 
-void TakeHash(Texture& tex);
 
 class VulkanBackend final : public Backend {
 public:
@@ -2638,7 +2555,6 @@ Variant* VulkanBackend::EnsureVariant(Shader* s, const ShaderOptions& opt, bool 
     if (last.variant->building.load(std::memory_order_acquire)) {
         Want(last.variant->wanted);
         if (!wait) return nullptr;
-        WaitDiag diag;  // diag
         WaitBuilt(last.variant->building);
     }
     return last.variant->spirv.empty() ? nullptr : last.variant;
@@ -2655,7 +2571,6 @@ Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt, bool wa
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->spirv, ShaderTarget::Spirv)) return v.get();
     if (wait) {
-        WaitDiag diag;  // diag
         BuildVariant(*v, hlsl, profile);
     } else {
         v->building = true;
@@ -2718,7 +2633,6 @@ VkPipeline VulkanBackend::MakePipeline(const PipelineKey& k, uint64_t key, bool 
     VkShaderModule ps = k.ps ? Module(*const_cast<Variant*>(k.ps)) : VK_NULL_HANDLE;
     if (!vs || (k.ps && !ps)) return VK_NULL_HANDLE;
     if (!later) {
-        WaitDiag diag{true};  // diag
         g_perf.pipelines++;
         pipelines_made_++;
         return CreatePipeline(k, vs, ps);
@@ -3127,14 +3041,6 @@ void VulkanBackend::CheckBytes(Texture& tex, const xenos::TextureFetch& t, const
     tex.pack_gen = 0;
 }
 
-// a texture's hash ahead, unless another thread took it
-void TakeHash(Texture& tex) {
-    uint32_t waiting = kHashWaiting;
-    if (!tex.next_state.compare_exchange_strong(waiting, kHashTaken)) return;
-    tex.next_hash = GuestHash(tex.guest, tex.guest_levels);
-    tex.next_state.store(kHashDone, std::memory_order_release);
-}
-
 // the hash ahead of a texture the render thread wants now: hashed here, or waited for if a pool thread is on it
 uint64_t VulkanBackend::NextHash(Texture& tex) {
     TakeHash(tex);
@@ -3441,72 +3347,15 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
     count = a.count;
     index_buffer_ = CurrentFrame().data.chunks.empty() ? VK_NULL_HANDLE
                                                        : CurrentFrame().data.chunks[CurrentFrame().data.at].buffer;
-    D3D_PRIMITIVE_TOPOLOGY direct;
-    if (a.indices && DirectTopology(a.prim, direct)) {
-        switch (a.prim) {
-            case kPrimPointList: topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
-            case kPrimLineList: topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
-            case kPrimLineStrip: topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
-            case kPrimTriangleStrip: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
-            default: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
-        }
+    D3D_PRIMITIVE_TOPOLOGY drawn;
+    if (a.indices && DirectTopology(a.prim, drawn)) {
+        topo = Vk(drawn);
         return count && UploadDirectIndices(a, min, max);
     }
-    std::vector<uint32_t>& src = index_src_;
-    src.resize(a.count);
-    if (a.indices && a.index32) {
-        std::memcpy(src.data(), a.indices, size_t(a.count) * 4);
-        xenos::SwapEndian(reinterpret_cast<uint8_t*>(src.data()), size_t(a.count) * 4, xenos::Endian(a.index_endian));
-    } else if (a.indices) {
-        // of the swaps only 8 in 16 stays within a 16 bit index
-        bool swap = xenos::Endian(a.index_endian) == xenos::Endian::Swap8In16;
-        for (uint32_t i = 0; i < a.count; i++) {
-            uint16_t v;
-            std::memcpy(&v, a.indices + i * 2, 2);
-            if (swap) v = __builtin_bswap16(v);
-            src[i] = v == 0xFFFF ? 0xFFFFFFFF : v;  // strip cut as the host's 32 bit cut value
-        }
-    } else {
-        for (uint32_t i = 0; i < a.count; i++) src[i] = a.start + i;
-    }
-    std::vector<uint32_t>& out = index_out_;
-    out.clear();
-    switch (a.prim) {
-        case kPrimPointList: topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
-        case kPrimLineList: topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
-        case kPrimLineStrip: topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
-        case kPrimTriangleStrip: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
-        case kPrimLineLoop:
-            topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
-            if (!src.empty()) src.push_back(src[0]);
-            break;
-        case kPrimTriangleFan:
-            topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-            for (uint32_t i = 1; i + 1 < src.size(); i++) out.insert(out.end(), {src[0], src[i], src[i + 1]});
-            break;
-        case kPrimQuadList:
-            topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-            for (uint32_t i = 0; i + 3 < src.size(); i += 4) {
-                out.insert(out.end(), {src[i], src[i + 1], src[i + 2], src[i], src[i + 2], src[i + 3]});
-            }
-            break;
-        case kPrimTriangleList: topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
-        default:
-            static bool logged = false;
-            if (!std::exchange(logged, true)) LOGR("Vulkan: primitive type %u left out", a.prim);
-            return false;
-    }
-    const std::vector<uint32_t>& list = out.empty() ? src : out;
+    const std::vector<uint32_t>& list = ListIndices(a, drawn, min, max, index_src_, index_out_);
     count = uint32_t(list.size());
     if (!count) return false;
-    min = UINT32_MAX;
-    max = 0;
-    for (uint32_t v : list) {
-        if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
-        min = std::min(min, v);
-        max = std::max(max, v);
-    }
-    if (min > max) return false;
+    topo = Vk(drawn);
     Alloc ib = Take(CurrentFrame().data, list.size() * 4, 4);
     if (!ib.cpu) return false;
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
@@ -5286,7 +5135,7 @@ void VulkanBackend::EndCountedDraw(uint32_t q) {
 }
 
 void VulkanBackend::LeftOut() {
-    NoteLeftOut();  // diag
+    fcip::g_left_out++;
     for (uint32_t q : open_queries_) title_queries_[q].missed = true;
 }
 

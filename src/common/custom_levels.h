@@ -33,6 +33,7 @@ std::filesystem::path NewLevelsFolder();
 inline constexpr const char* kUnsavedLevelPrefix = "UNSAVED_";  // a new level's name there
 std::filesystem::path CustomLevelFolder(const std::string& level);  // in either folder
 std::vector<CustomLevel> FindCustomLevels();  // any thread, in folder name order
+std::string CampaignLevelOf(const std::string& level);  // the one a custom level is made from, empty for any other
 // the game streams a level's sectors by the CRC of their path, which only a pack's FAT answers, so a custom level's
 // folder is packed into <level>.dat and <level>.fat, the pack the level start opens, in FCIP.exe with its base level's
 // files; made again when a file is newer

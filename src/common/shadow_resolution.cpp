@@ -38,7 +38,6 @@
 // that holds every map's texels, so the sharper maps keep their stock size and the shared centre.
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -46,6 +45,7 @@
 #include <utility>
 
 #include "common/draw_distance.h"
+#include "common/guest_memory.h"
 #include "common/render_pass.h"
 #include "common/settings.h"
 #include "common/view_clip.h"
@@ -169,8 +169,6 @@ uint32_t Wanted(uint32_t side) {
     uint64_t scaled = std::min<uint64_t>((want + 7) & ~uint64_t(7), kMaxSide);
     return scaled == side ? 0 : uint32_t(scaled);
 }
-
-void WF(uint32_t va, float f) { W32(va, std::bit_cast<uint32_t>(f)); }
 
 struct Vec {
     double x = 0;

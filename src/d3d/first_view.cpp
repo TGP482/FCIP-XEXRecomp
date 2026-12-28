@@ -6,7 +6,6 @@
 #include <utility>
 
 #include "common/render_pass.h"
-#include "core/log.h"
 #include "gpu/compiler.h"
 
 namespace d3d {
@@ -76,7 +75,6 @@ void FirstViewSwap(uint32_t front[6]) {
     Clock::time_point now = Clock::now();
     if (g_settled < kSettled && now - g_start < kLongest && now - g_drawn < kNoScene) return;
     g_hold = Hold::Off;
-    LOGR("first view: loading screen held %.1f s", std::chrono::duration<double>(now - g_start).count());
 }
 
 bool FirstViewHeld(uint32_t base) {

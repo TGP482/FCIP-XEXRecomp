@@ -89,14 +89,7 @@ void SyncFields(const Sequence* s) {
     }
 }
 
-std::string AttributeIn(const XmlElement& e, const char* key) {
-    for (const XmlAttribute& a : e.attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
-float FloatIn(const XmlElement& e, const char* key) { return std::strtof(AttributeIn(e, key).c_str(), nullptr); }
+float FloatIn(const XmlElement& e, const char* key) { return std::strtof(Find(e.attributes, key).c_str(), nullptr); }
 
 std::string TrackLabel(int param) {
     for (const TrackName& t : kTrackNames) {
@@ -177,8 +170,8 @@ std::string NodeName(const Sequence& s, const XmlElement& e) {
 
 std::string ElementLabel(const Sequence& s, const XmlElement& e) {
     if (e.tag == "Node") return "Node: " + NodeName(s, e);
-    if (e.tag == "Track") return TrackLabel(std::atoi(AttributeIn(e, "ParamId").c_str()));
-    if (e.tag == "Key") return "Key " + AttributeIn(e, "time") + "s";
+    if (e.tag == "Track") return TrackLabel(std::atoi(Find(e.attributes, "ParamId").c_str()));
+    if (e.tag == "Key") return "Key " + Find(e.attributes, "time") + "s";
     return e.tag;
 }
 
@@ -263,7 +256,7 @@ void DrawElementButtons(const Sequence& s, const XmlElement& e) {
     if (e.tag == "Track") {
         ImGui::SameLine();
         std::string add = "Add Key at " + Format(g_time) + "s";
-        int param = std::atoi(AttributeIn(e, "ParamId").c_str());
+        int param = std::atoi(Find(e.attributes, "ParamId").c_str());
         if (ImGui::SmallButton(add.c_str())) {
             AddMovieChild(s.node, e.path, "Key", NewKey(param, NodeName(s, e)), KeyIndex(s, e));
         }

@@ -5,10 +5,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <iterator>
 
 #include "common/fpsfixes.h"
+#include "common/guest_memory.h"
 #include "common/input.h"
 #include "common/keys.h"
 #include "common/menu.h"
@@ -90,12 +90,6 @@ bool SetPhysics(PPCContext& ctx, uint32_t entity, bool enable) {
     if (!enable && R32(entity + kEntityCollider)) return false;
     CallGuest(ctx, SYM_Entity_EnablePhysics, {entity, enable ? 1u : 0u});
     return true;
-}
-
-void WF(uint32_t addr, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(addr, raw);
 }
 
 // moves the entity along the look, as ProcessMovements turns its move: strafe x, forward y, up z about the yaw

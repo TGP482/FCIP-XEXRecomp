@@ -50,10 +50,6 @@ bool EnsureVec() {
     return g_vec != 0;
 }
 
-void ReadVec(uint32_t at, float out[3]) {
-    for (uint32_t i = 0; i < 3; i++) out[i] = GF(at + i * 4);
-}
-
 uint32_t WriteVec(const float v[3]) {
     for (uint32_t i = 0; i < 3; i++) {
         uint32_t bits;

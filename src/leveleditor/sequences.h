@@ -1,7 +1,6 @@
 // the level's cutscenes and scripted sequences: moviedata.xml kept as the level loads it, edited, given back to the
 // game's movie system and saved with a custom level (sequences.cpp)
 #pragma once
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>

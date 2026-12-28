@@ -47,10 +47,6 @@ std::shared_ptr<const std::vector<ViewEntity>> g_entities = std::make_shared<std
 uint32_t g_scratch = 0;
 std::unordered_map<uint32_t, std::vector<XmlAttribute>> g_properties;  // by entity id
 
-void ReadVec(uint32_t at, float out[3]) {
-    for (uint32_t i = 0; i < 3; i++) out[i] = GF(at + i * 4);
-}
-
 // a box with no volume, or one the engine would not use, is none
 bool UsableBox(const float min[3], const float max[3]) {
     bool volume = false;
@@ -65,7 +61,7 @@ ViewEntity ReadEntity(PPCContext& ctx, uint32_t entity) {
     ViewEntity e;
     e.id = R32(entity + kEntityId);
     e.name = GuestString(entity + kEntityName);
-    if (uint32_t cls = uint32_t(CallGuest(ctx, Method(entity, kEntityClassName), {entity}))) e.cls = ReadCString(cls);
+    e.cls = ClassOf(ctx, entity);
     if (uint32_t pos = uint32_t(CallGuest(ctx, Method(entity, kEntityPosition), {entity, 1}))) ReadVec(pos, e.pos);
     ReadVec(entity + kEntityAngles, e.angles);
     CallGuest(ctx, Method(entity, kEntityBBox), {entity, g_scratch + kScratchMin, g_scratch + kScratchMax});

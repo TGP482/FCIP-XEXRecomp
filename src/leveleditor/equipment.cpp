@@ -6,7 +6,6 @@
 // game the same values; undo puts a copy of the edited node back.
 #include "leveleditor/equipment.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -276,31 +275,17 @@ void SetMaxAmmo(const std::string& key, const std::string& value) {
 
 // Panel, window thread
 
-void Heading(const char* text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, fcip::kHeading);
-    ImGui::TextUnformatted(text);
-    ImGui::PopStyleColor();
-    ImGui::Separator();
-}
-
-void Row(const char* label) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(ImGui::GetFontSize() * 10);
-    ImGui::SetNextItemWidth(-1);
-}
-
 // one int per ammo kind; set(key, value) queues the edit
 void DrawAmmo(const std::vector<XmlAttribute>& ammo, const std::function<void(std::string, std::string)>& set) {
     for (const XmlAttribute& a : ammo) {
-        Row(a.key.c_str());
+        Row(a.key.c_str(), 10);
         std::string edited;
         if (DrawField(a.key.c_str(), FieldKind::Int, a.value, edited)) set(a.key, edited);
     }
 }
 
 void DrawPlayerPack() {
-    Row("Player's pack");
+    Row("Player's pack", 10);
     if (!ImGui::BeginCombo("##player", g_view.player.c_str())) return;
     for (const Pack& p : g_view.packs) {
         if (!ImGui::Selectable(p.name.c_str(), p.name == g_view.player)) continue;
@@ -318,14 +303,14 @@ void DrawItems(const Pack& p) {
         ImGui::Text("%s (%s)", p.items[i].name.c_str(), p.items[i].type.c_str());
         ImGui::PopID();
     }
-    Row("Add item");
+    Row("Add item", 10);
     if (ImGui::BeginCombo("##add", "pick an item")) {
         for (const EquipItem& item : kEquipItems) {
             if (ImGui::Selectable(item.name)) AddItem(p.name, item);
         }
         ImGui::EndCombo();
     }
-    Row(kPrimary);
+    Row(kPrimary, 10);
     if (ImGui::BeginCombo("##primary", p.primary.c_str())) {
         for (const Item& item : p.items) {
             if (ImGui::Selectable(item.name.c_str(), item.name == p.primary)) SetPrimary(p.name, item.name);
@@ -367,7 +352,7 @@ void DrawWeapons() {
         ImGui::TextUnformatted(g_view.used[i].c_str());
         ImGui::PopID();
     }
-    Row("Preload");
+    Row("Preload", 10);
     if (ImGui::BeginCombo("##preload", "pick a weapon")) {
         for (const char* w : kWeaponNames) {
             bool used = false;

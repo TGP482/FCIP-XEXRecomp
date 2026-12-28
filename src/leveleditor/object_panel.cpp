@@ -147,11 +147,6 @@ uint32_t SelectedObject(uint32_t tool) {
     return R32(first);
 }
 
-std::string ClassOf(PPCContext& ctx, uint32_t entity) {
-    uint32_t cls = uint32_t(CallGuest(ctx, Method(entity, kEntityClassName), {entity}));
-    return cls ? ReadCString(cls) : std::string();
-}
-
 std::string LabelOf(PPCContext& ctx, uint32_t entity) {
     std::string cls = ClassOf(ctx, entity);
     std::string label = GuestString(entity + kEntityName);
@@ -359,11 +354,6 @@ void Queue(const Node& n, const Attribute& a, const char* value) {
     g_edits.push_back({g_view.entity_id, n.table, n.path, {}, a.key, value});
 }
 
-// an enemy's anchor fields (FirstAnchor, OnPlayerSeenAnchor1) name one of the level's anchors; AnchorGroupID does not
-bool IsAnchorField(const std::string& key) {
-    return key.find("Anchor") != std::string::npos && key.find("ID") == std::string::npos;
-}
-
 // a selX choice list's own table, or its copy saved beside selX: the script reads selX alone
 bool IsChoiceList(const std::string& name) {
     return name.size() > 4 && name.compare(0, 4, "enum") == 0 && std::isupper(uint8_t(name[4]));
@@ -393,7 +383,7 @@ void DrawValue(const Node& n, const Attribute& a, char* text) {
     std::vector<std::string> choices = ChoicesOf(a.key);
     std::span<const char* const> items = PickerItemsOf(a.key, text);
     FieldKind kind = KindOfKey(a.key);
-    bool anchor = IsAnchorField(a.key);
+    bool anchor = IsAnchorKey(a.key);
     ImGui::SetNextItemWidth(anchor ? -ImGui::GetFrameHeight() : -1);
     std::string edited;
     bool done = false;

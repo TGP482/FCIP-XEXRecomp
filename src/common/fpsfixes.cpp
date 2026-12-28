@@ -11,6 +11,7 @@
 
 #include "common/fpsfixes.h"
 #include "common/fov.h"
+#include "common/guest_memory.h"
 #include "common/input.h"
 #include "d3d/first_view.h"
 #include "xdk/hle.h"
@@ -188,12 +189,6 @@ PPC_FUNC(GUEST(Timer_FrameTime)) {
 constexpr uint32_t kAnimationClock = 0x18;
 constexpr uint32_t kClockCarry = 0x24;
 constexpr uint32_t kAnimationStepped = 0x20;
-
-static void WF(uint32_t va, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(va, raw);
-}
 
 PPC_EXTERN_FUNC(GUEST_ORIG(Animation_Step));
 
@@ -1852,7 +1847,6 @@ PPC_FUNC(GUEST(Shake_Update)) {
 // characters are the players whose update (vtable +0x20) is the AI one; the local player still updates every frame.
 
 constexpr uint32_t kEntityContainer = 0x254;
-constexpr uint32_t kEntityAiObject = 0x2F8;
 constexpr uint32_t kPlayerUpdate = 0x20;  // CPlayer: its vtable's update
 
 static bool AiCharacterEntity(uint32_t entity) {

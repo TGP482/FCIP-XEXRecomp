@@ -4,7 +4,6 @@
 // boundary, the walkable polygons with their neighbours, the obstacles cut out of them, its exits to other graphs
 // and the hide points. The view draws them as the game loaded them, within reach of the camera, and on its own toggle
 // the graphs a custom level's save would write now, built again whenever the AI objects change.
-#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>

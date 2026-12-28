@@ -1,8 +1,6 @@
 // default.xex: the settings entries in the User page and the pause menu's OPTIONS, the pages they open inside
 // CONTROLLER OPTIONS, EXIT and CUSTOM CAMPAIGN on the main menu and the main menu watermark
 #include <algorithm>
-#include <cstring>
-#include <iterator>
 #include <string>
 #include <vector>
 

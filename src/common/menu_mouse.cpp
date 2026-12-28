@@ -16,6 +16,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/guest_memory.h"
 #include "common/input.h"
 #include "common/keys.h"
 #include "common/menu.h"
@@ -77,7 +78,6 @@ constexpr uint32_t kImageHigh = 0x82A00000u;
 constexpr uint32_t kMaxChildren = 256u;
 constexpr int kMaxWheelSteps = 5;
 
-bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
 uint32_t Read32(uint32_t addr) { return GuestOk(addr) ? R32(addr) : 0; }
 int16_t ReadS16(uint32_t addr) { return GuestOk(addr) ? int16_t(R16(addr)) : 0; }
 uint8_t Read8(uint32_t addr) { return GuestOk(addr) ? R8(addr) : 0; }

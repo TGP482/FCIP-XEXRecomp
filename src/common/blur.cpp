@@ -3,6 +3,7 @@
 // ZoomDef bBlur and the lock; feral run writes type 1, scaled by player+0x5D8, the only writer of type 1, and fades
 // any type 1 blur once the run ends.
 #include "common/settings.h"
+#include "common/guest_memory.h"
 #include "xdk/hle.h"
 
 using namespace kernel;
@@ -14,8 +15,6 @@ constexpr uint32_t kBlurLock = 0x994;
 constexpr uint32_t kBlurAmount = 0x998;
 constexpr uint32_t kBlurType = 0x9B8;
 constexpr uint32_t kRadialType = 1;
-
-bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
 
 }  // namespace
 

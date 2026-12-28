@@ -4,10 +4,8 @@
 // take their ExtraParam from what the level has: its sequences, anchors and entities.
 #include "leveleditor/link_edit.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <memory>
 #include <string>
 #include <vector>
 #include <set>

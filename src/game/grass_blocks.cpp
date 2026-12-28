@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/grass_tiles.h"
+#include "common/guest_memory.h"
 #include "common/settings.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
@@ -75,12 +76,6 @@ constexpr uint32_t kBudgetBytes = 48u << 20;
 constexpr uint32_t kMaxGridSide = 256;
 constexpr uint32_t kNoTile = 0;
 constexpr uint32_t kNever = 0xFFFFFFFFu;
-
-void WF(uint32_t addr, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(addr, raw);
-}
 
 struct Slot {
     uint32_t entry = 0;

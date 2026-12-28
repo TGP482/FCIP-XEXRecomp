@@ -1,7 +1,6 @@
 #include "common/lzma.h"
 
 #include <algorithm>
-#include <array>
 #include <iterator>
 #include <utility>
 

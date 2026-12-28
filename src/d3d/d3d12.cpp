@@ -1,4 +1,5 @@
 #include "gpu/backend.h"
+#include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/latency.h"
@@ -221,18 +222,6 @@ enum : uint32_t {
     kRootCount,
 };
 
-uint32_t Bits(uint32_t v, uint32_t at, uint32_t n) { return v >> at & ((1u << n) - 1); }
-int32_t SignedBits(uint32_t v, uint32_t at, uint32_t n) { return int32_t(Bits(v, at, n) << (32 - n)) >> (32 - n); }
-
-uint32_t Be32(const uint8_t* p) {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return __builtin_bswap32(v);
-}
-
-// GPU addresses are physical, read through the 4 KB page window
-const uint8_t* Guest(uint32_t address) { return mem::Base() + mem::VirtualFromPhysical(address); }
-
 D3D12_RESOURCE_DESC BufferDesc(uint64_t bytes) {
     D3D12_RESOURCE_DESC d{};
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -258,23 +247,7 @@ D3D12_RESOURCE_DESC TextureDesc(DXGI_FORMAT fmt, uint32_t w, uint32_t h, uint32_
     return d;
 }
 
-// render target formats (RB_COLOR_INFO), held in the closest host format with at least their range
-DXGI_FORMAT ColorFormat(uint32_t f) {
-    switch (f) {
-        case 0: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case 1: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        case 2:
-        case 10: return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case 4:
-        case 6: return DXGI_FORMAT_R16G16_FLOAT;
-        case 14: return DXGI_FORMAT_R32_FLOAT;
-        case 15: return DXGI_FORMAT_R32G32_FLOAT;
-        default: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    }
-}
-DXGI_FORMAT ColorResourceFormat(uint32_t f) { return f <= 1 ? DXGI_FORMAT_R8G8B8A8_TYPELESS : ColorFormat(f); }
-DXGI_FORMAT ColorReadFormat(uint32_t f) { return f <= 1 ? DXGI_FORMAT_R8G8B8A8_UNORM : ColorFormat(f); }
-bool WideColor(uint32_t f) { return f == 5 || f == 7 || f == 12 || f == 15; }
+bool WideTarget(uint32_t f) { return f == 5 || f == 7 || f == 12 || f == 15; }
 
 // D3D12 compare functions are the console's plus one
 D3D12_COMPARISON_FUNC Compare(uint32_t f) { return D3D12_COMPARISON_FUNC(f + 1); }
@@ -348,10 +321,6 @@ struct Texture {
     uint32_t pack_gen = 0;
     Texture* swap = nullptr;
 };
-
-// who hashes a texture ahead: a pool thread or, when it is wanted first, the render thread
-enum HashState : uint32_t { kHashWaiting, kHashTaken, kHashDone };
-void TakeHash(Texture& tex);
 
 // a resolve's copy, read in place of the guest texture at its address
 struct Resolved {
@@ -522,7 +491,6 @@ struct TargetViews {
 
 // Fenced draws read guest memory the title leaves alone until a fence past them passes, so what a fenced draw
 // uploaded is used again by later ones until a fence passes or the upload ring starts over (an epoch)
-constexpr size_t kKeptUploads = 4096;  // a power of two
 
 struct KeptVertices {
     const uint8_t* data = nullptr;
@@ -541,11 +509,6 @@ struct KeptIndices {
     uint32_t min = 0;
     uint32_t max = 0;
 };
-
-size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
-    uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
-    return size_t(h >> 52) & (kKeptUploads - 1);
-}
 
 struct Query {
     uint64_t fence = 0;  // submission the result is resolved in, 0 while recording
@@ -612,8 +575,6 @@ D3D12_STREAM_OUTPUT_DESC CasterOutput(uint32_t stream) {
     return {kDecls[i].data(), entries, kStrides, 1, 0};
 }
 
-uint64_t ResolvedKey(uint32_t base, uint64_t key) { return uint64_t(base) | key << 32; }
-
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -643,98 +604,6 @@ void LogPerf() {
          p.tex_bytes / n / kMb, p.upload_bytes / n / kMb, p.shaders, p.pipelines);
     p = Perf{};
 }
-
-// BMP: BITMAPFILEHEADER then BITMAPINFOHEADER, 32 bit top down
-constexpr uint32_t kBmpHeaderBytes = 54;
-constexpr uint32_t kBmpInfoBytes = 40;
-
-void WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgra) {
-    uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};
-    auto put = [&](int at, uint32_t v) { std::memcpy(hd + at, &v, 4); };
-    put(2, kBmpHeaderBytes + uint32_t(bgra.size()));
-    put(10, kBmpHeaderBytes);
-    put(14, kBmpInfoBytes);
-    put(18, w);
-    put(22, uint32_t(-int32_t(h)));
-    hd[26] = 1;   // planes
-    hd[28] = 32;  // bits per pixel
-    put(34, uint32_t(bgra.size()));
-    std::ofstream f(path, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(hd), kBmpHeaderBytes);
-    f.write(reinterpret_cast<const char*>(bgra.data()), std::streamsize(bgra.size()));
-}
-
-// runs a job over an index range on the workers, with the caller (Run) or in the background (Start, then Wait)
-class WorkPool {
-public:
-    WorkPool() {
-        uint32_t workers = std::max(1u, std::thread::hardware_concurrency() / 2) - 1;
-        for (uint32_t i = 0; i < workers; i++) threads_.emplace_back([this] { Work(); });
-    }
-    ~WorkPool() {
-        {
-            std::lock_guard lock(lock_);
-            stop_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& t : threads_) t.join();
-    }
-
-    void Run(size_t count, const std::function<void(size_t)>& job) {
-        Start(count, job);
-        Take();
-        Wait();
-    }
-    // job lives until Wait returns
-    void Start(size_t count, const std::function<void(size_t)>& job) {
-        Wait();
-        if (!count) return;
-        {
-            std::lock_guard lock(lock_);
-            job_ = &job;
-            count_ = count;
-            next_ = 0;
-            busy_ = threads_.size();
-            generation_++;
-        }
-        wake_.notify_all();
-    }
-    void Wait() {
-        std::unique_lock lock(lock_);
-        done_.wait(lock, [&] { return busy_ == 0; });
-    }
-
-private:
-    void Take() {
-        for (size_t i = next_++; i < count_; i = next_++) (*job_)(i);
-    }
-
-    void Work() {
-        uint64_t seen = 0;
-        for (;;) {
-            {
-                std::unique_lock lock(lock_);
-                wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
-                if (stop_) return;
-                seen = generation_;
-            }
-            Take();
-            std::lock_guard lock(lock_);
-            if (--busy_ == 0) done_.notify_one();
-        }
-    }
-
-    std::vector<std::thread> threads_;
-    std::mutex lock_;
-    std::condition_variable wake_;
-    std::condition_variable done_;
-    const std::function<void(size_t)>* job_ = nullptr;
-    size_t count_ = 0;
-    std::atomic<size_t> next_ = 0;
-    size_t busy_ = 0;
-    uint64_t generation_ = 0;
-    bool stop_ = false;
-};
 
 // a texture view as the draw needs it; Texture pointers live as long as the backend
 struct ViewKey {
@@ -823,7 +692,6 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv(uint32_t i) const;
 
     // targets
-    uint32_t TargetHeight(const State& s) const;
     bool TargetKeyOf(const Surface& sf, bool depth, uint32_t width, uint64_t& map_key) const;
     Target* EnsureTarget(const Surface& sf, bool depth, uint32_t width, uint32_t height);
     void DropTargets();
@@ -906,7 +774,6 @@ private:
     bool BindDrawTargets(const State& s, const ShaderInfo& ps, PipelineKey& k, Bound& b, bool motion, bool albedo);
     void FinishKey(const State& s, D3D12_PRIMITIVE_TOPOLOGY topo, PipelineKey& k) const;
     void FillDrawConstants(const State& s, const Bound& b, DrawConstants& c) const;
-    Rect GuestScissor(const State& s, uint32_t w, uint32_t h) const;
     D3D12_RECT HostRect(const Rect& r, float scale) const;
     bool UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& topo, uint32_t& count, uint32_t& min,
                        uint32_t& max);
@@ -1859,12 +1726,6 @@ void D3D12Backend::Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D
 
 // Targets
 
-// the title never says how tall a target is: the scissor it draws with is its height
-uint32_t D3D12Backend::TargetHeight(const State& s) const {
-    uint32_t br = s.Reg(kPaScWindowScissorBr);
-    return std::max<uint32_t>({Bits(br, 16, 15), s.tiled_height, 1});
-}
-
 uint64_t TargetMapKey(const Surface& sf, bool depth, uint32_t width, uint64_t key) {
     uint64_t k = uint64_t(sf.base) | uint64_t(sf.format) << 12 | uint64_t(depth) << 16 | uint64_t(sf.samples) << 17 |
                  uint64_t(width) << 24;
@@ -1986,20 +1847,13 @@ void D3D12Backend::DropTargets() {
     Unbind();
 }
 
-// RB_SURFACE_INFO: pitch in pixels, samples 1, 2 or 4
-uint32_t SurfacePitch(const State& s) { return Bits(s.Reg(kRbSurfaceInfo), 0, 14); }
-uint32_t SurfaceSamples(const State& s) { return 1u << std::min<uint32_t>(Bits(s.Reg(kRbSurfaceInfo), 16, 2), 2); }
-uint32_t TargetWidth(const State& s) { return std::max(SurfacePitch(s), s.tiled_width); }
-
-uint32_t ColorInfo(const State& s, uint32_t i) { return s.Reg(i == 0 ? kRbColorInfo : kRbColor1Info + i - 1); }
-
-Surface ColorSurface(const State& s, uint32_t i) {
+Surface SurfaceOf(const State& s, uint32_t i) {
     uint32_t info = ColorInfo(s, i);
     return {Bits(info, 0, 12), Bits(info, 16, 4), SurfaceSamples(s), SurfacePitch(s)};
 }
 
 Target* D3D12Backend::ColorTarget(const State& s, uint32_t i, uint32_t height) {
-    return EnsureTarget(ColorSurface(s, i), false, TargetWidth(s), height);
+    return EnsureTarget(SurfaceOf(s, i), false, TargetWidth(s), height);
 }
 
 Target* D3D12Backend::DepthTarget(const State& s, uint32_t height) {
@@ -2011,7 +1865,7 @@ Target* D3D12Backend::DepthTarget(const State& s, uint32_t height) {
 // EDRAM tiles hold 80 x 16 samples of 32 bits, 40 x 16 of 64
 uint32_t D3D12Backend::SpanTiles(const Target& t) const {
     const Surface& sf = t.surface;
-    uint32_t tile_w = !t.depth && WideColor(sf.format) ? 40 : 80;
+    uint32_t tile_w = !t.depth && WideTarget(sf.format) ? 40 : 80;
     uint32_t sx = sf.samples == 4 ? 2 : 1;
     uint32_t sy = sf.samples >= 2 ? 2 : 1;
     uint32_t cols = (sf.pitch * sx + tile_w - 1) / tile_w;
@@ -2104,7 +1958,6 @@ Variant* D3D12Backend::Compiled(Variant* v, bool wait) {
             return v;
         }
         if (wait) {
-            WaitDiag diag;  // diag
             BuildVariant(*v, hlsl, v->profile);
         } else {
             v->building = true;
@@ -2116,7 +1969,6 @@ Variant* D3D12Backend::Compiled(Variant* v, bool wait) {
     if (v->building.load(std::memory_order_acquire)) {
         Want(v->wanted);
         if (!wait) return nullptr;
-        WaitDiag diag;  // diag
         WaitBuilt(v->building);
     }
     return v->dxil.empty() ? nullptr : v;
@@ -2395,7 +2247,6 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (ps) ps_code = {ps->dxil.data(), ps->dxil.size()};
     g_perf.pipelines++;
     d3d::BuildNear(vs.shader, ps ? ps->shader : 0);
-    WaitDiag diag{true};  // diag
     ComPtr<ID3D12PipelineState> pso = MakePipeline(k, vs_code, ps_code);
     if (pso) {
         Post([this, k, vs_code, ps_code, pso] {
@@ -2512,88 +2363,6 @@ ID3D12PipelineState* D3D12Backend::EnsureResolvePipeline(DXGI_FORMAT rtv, bool m
 }
 
 // Textures
-
-// change detection over large spans: four lanes run side by side instead of one multiply chain
-uint64_t SpanHash(const void* data, size_t n, uint64_t seed) {
-    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
-    constexpr size_t kLanes = 4;
-    auto* p = static_cast<const uint8_t*>(data);
-    uint64_t h[kLanes] = {seed, seed + 1, seed + 2, seed + 3};
-    size_t i = 0;
-    for (; i + kLanes * 8 <= n; i += kLanes * 8) {
-        for (size_t k = 0; k < kLanes; k++) {
-            uint64_t v;
-            std::memcpy(&v, p + i + k * 8, 8);
-            h[k] = (h[k] ^ v) * kMul;
-            h[k] ^= h[k] >> 29;
-        }
-    }
-    return Hash64(h, sizeof(h), Hash64(p + i, n - i, n));
-}
-
-// the guest bytes a texture covers, levels and faces included, as address and size
-template <class F>
-void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
-    const xenos::FormatInfo& fi = xenos::Info(t.format);
-    for (const xenos::Level& l : levels) {
-        uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
-        uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
-        f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));
-    }
-}
-
-uint64_t GuestHash(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels) {
-    uint64_t h = 0;
-    EachSpan(t, levels, [&](uint32_t address, uint32_t size) { h = SpanHash(Guest(address), size, h); });
-    return h;
-}
-
-// checks a texture's bytes hold before its pages are watched for writes: well past a 15 fps video even at 2000 fps
-constexpr uint32_t kWatchAfter = 240;
-
-uint32_t PhysicalOf(uint32_t address) { return address & (mem::kPhysicalSize - 1); }
-
-uint64_t PageWrites(const Texture& tex) {
-    uint64_t sum = 0;
-    EachSpan(tex.guest, tex.guest_levels, [&](uint32_t address, uint32_t size) {
-        sum += mem::WriteSum(PhysicalOf(address), size);
-    });
-    return sum;
-}
-
-// nothing wrote a watched texture's pages since it was watched; a write ends the watch
-bool Unwritten(Texture& tex) {
-    if (!tex.watched) return false;
-    uint64_t writes = mem::Writes();
-    if (writes == tex.writes_seen) return true;
-    if (PageWrites(tex) != tex.write_sum) {
-        tex.watched = false;
-        tex.stable = 0;
-        return false;
-    }
-    tex.writes_seen = writes;
-    return true;
-}
-
-// counts before protection: a write that lands after the hash that follows still moves them
-bool WatchPages(Texture& tex) {
-    tex.writes_seen = mem::Writes();
-    tex.write_sum = PageWrites(tex);
-    bool ok = true;
-    EachSpan(tex.guest, tex.guest_levels, [&](uint32_t address, uint32_t size) {
-        ok = ok && mem::Watch(PhysicalOf(address), size);
-    });
-    tex.watched = ok;
-    return ok;
-}
-
-DXGI_FORMAT HostTextureFormat(const xenos::TextureFetch& t) {
-    const xenos::FormatInfo& fi = xenos::Info(t.format);
-    bool is_signed = std::any_of(std::begin(t.sign), std::end(t.sign), [](xenos::Sign s) {
-        return s == xenos::Sign::Signed;
-    });
-    return is_signed && fi.host_signed != DXGI_FORMAT_UNKNOWN ? fi.host_signed : fi.host;
-}
 
 Texture* D3D12Backend::EnsureTexture(const xenos::TextureFetch& t) {
     if (!t.base || xenos::Info(t.format).convert == xenos::Convert::Unsupported) return nullptr;
@@ -2713,14 +2482,6 @@ void D3D12Backend::CheckBytes(Texture& tex, const xenos::TextureFetch& t, const 
     tex.pack_gen = 0;
 }
 
-// a texture's hash ahead, unless another thread took it
-void TakeHash(Texture& tex) {
-    uint32_t waiting = kHashWaiting;
-    if (!tex.next_state.compare_exchange_strong(waiting, kHashTaken)) return;
-    tex.next_hash = GuestHash(tex.guest, tex.guest_levels);
-    tex.next_state.store(kHashDone, std::memory_order_release);
-}
-
 // the hash ahead of a texture the render thread wants now: hashed here, or waited for if a pool thread is on it
 uint64_t D3D12Backend::NextHash(Texture& tex) {
     TakeHash(tex);
@@ -2832,10 +2593,6 @@ Resolved* D3D12Backend::FindResolved(const xenos::TextureFetch& t, const Texture
     // a block compressed fetch never reads a resolve: the address was reused since
     bool blocks = xenos::Info(t.format).block > 1;
     return b.dimension <= 1 && !blocks ? &resolved->second : nullptr;
-}
-
-void ReadFetch(const State& s, uint32_t index, uint32_t out[6]) {
-    for (uint32_t k = 0; k < 6; k++) out[k] = Be32(s.fetch + (index * 6 + k) * 4);
 }
 
 // what the extension's Sampled makes of each texture the stage binds
@@ -3197,97 +2954,8 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     }
 }
 
-// the window scissor in the target's pixels, within w x h
-Rect D3D12Backend::GuestScissor(const State& s, uint32_t w, uint32_t h) const {
-    uint32_t tl = s.Reg(kPaScWindowScissorTl);
-    uint32_t br = s.Reg(kPaScWindowScissorBr);
-    int32_t x1 = Bits(tl, 0, 15);
-    int32_t y1 = Bits(tl, 16, 15);
-    int32_t x2 = Bits(br, 0, 15);
-    int32_t y2 = Bits(br, 16, 15);
-    if (!Bits(tl, 31, 1)) {
-        uint32_t wo = s.Reg(kPaScWindowOffset);
-        x1 += SignedBits(wo, 0, 15);
-        x2 += SignedBits(wo, 0, 15);
-        y1 += SignedBits(wo, 16, 15);
-        y2 += SignedBits(wo, 16, 15);
-    }
-    // a draw predicated to some tiles covers only them
-    const Rect& p = s.predicated;
-    if (p.x2 > p.x1) {
-        x1 = std::max(x1, p.x1);
-        y1 = std::max(y1, p.y1);
-        x2 = std::max(std::min(x2, p.x2), x1);
-        y2 = std::max(std::min(y2, p.y2), y1);
-    }
-    auto clamp = [](int32_t v, uint32_t limit) { return std::clamp(v, 0, int32_t(limit)); };
-    return {clamp(x1, w), clamp(y1, h), clamp(x2, w), clamp(y2, h)};
-}
-
 D3D12_RECT D3D12Backend::HostRect(const Rect& r, float scale) const {
     return {LONG(r.x1 * scale), LONG(r.y1 * scale), LONG(r.x2 * scale), LONG(r.y2 * scale)};
-}
-
-// the topology of a primitive type the host draws as the title gives it; false for the ones made lists
-bool DirectTopology(uint32_t prim, D3D12_PRIMITIVE_TOPOLOGY& topo) {
-    switch (prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; return true;
-        case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; return true;
-        case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; return true;
-        case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; return true;
-        case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; return true;
-        default: return false;
-    }
-}
-
-struct IndexRange {
-    uint32_t min;
-    uint32_t max;
-};
-
-// 16 bit indices widened, a strip cut as the host's 32 bit one; their range without cuts, in one branch free pass
-IndexRange CopyIndices16(const uint8_t* in, uint32_t count, bool swap, uint32_t* out) {
-    uint16_t lo = 0xFFFF;
-    uint16_t hi = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint16_t v;
-        std::memcpy(&v, in + i * 2, 2);
-        v = swap ? __builtin_bswap16(v) : v;
-        bool cut = v == 0xFFFF;
-        lo = std::min(lo, v);
-        hi = std::max(hi, uint16_t(cut ? 0 : v));
-        out[i] = cut ? 0xFFFFFFFFu : v;
-    }
-    return {lo, hi};
-}
-
-template <class Swap>
-IndexRange CopyIndices32(const uint8_t* in, uint32_t count, Swap swap, uint32_t* out) {
-    uint32_t lo = UINT32_MAX;
-    uint32_t hi = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t v;
-        std::memcpy(&v, in + i * 4, 4);
-        v = swap(v);
-        bool cut = v == 0xFFFF || v == 0xFFFFFFFF;
-        lo = std::min(lo, cut ? UINT32_MAX : v);
-        hi = std::max(hi, cut ? 0u : v);
-        out[i] = v;
-    }
-    return {lo, hi};
-}
-
-IndexRange CopyIndices32(const uint8_t* in, uint32_t count, xenos::Endian e, uint32_t* out) {
-    auto swap8in16 = [](uint32_t v) { return (v & 0xFF00FF00u) >> 8 | (v & 0x00FF00FFu) << 8; };
-    auto swap8in32 = [](uint32_t v) { return __builtin_bswap32(v); };
-    auto swap16in32 = [](uint32_t v) { return v >> 16 | v << 16; };
-    auto none = [](uint32_t v) { return v; };
-    switch (e) {
-        case xenos::Endian::Swap8In16: return CopyIndices32(in, count, swap8in16, out);
-        case xenos::Endian::Swap8In32: return CopyIndices32(in, count, swap8in32, out);
-        case xenos::Endian::Swap16In32: return CopyIndices32(in, count, swap16in32, out);
-        default: return CopyIndices32(in, count, none, out);
-    }
 }
 
 // the title's indices straight into the upload ring, byte order fixed
@@ -3322,61 +2990,9 @@ bool D3D12Backend::UploadIndices(const DrawArgs& a, D3D12_PRIMITIVE_TOPOLOGY& to
                                  uint32_t& max) {
     count = a.count;
     if (a.indices && DirectTopology(a.prim, topo)) return count && UploadDirectIndices(a, min, max);
-    std::vector<uint32_t>& src = index_src_;
-    src.resize(a.count);
-    if (a.indices && a.index32) {
-        std::memcpy(src.data(), a.indices, size_t(a.count) * 4);
-        xenos::SwapEndian(reinterpret_cast<uint8_t*>(src.data()), size_t(a.count) * 4, xenos::Endian(a.index_endian));
-    } else if (a.indices) {
-        // of the swaps only 8 in 16 stays within a 16 bit index
-        bool swap = xenos::Endian(a.index_endian) == xenos::Endian::Swap8In16;
-        for (uint32_t i = 0; i < a.count; i++) {
-            uint16_t v;
-            std::memcpy(&v, a.indices + i * 2, 2);
-            if (swap) v = __builtin_bswap16(v);
-            src[i] = v == 0xFFFF ? 0xFFFFFFFF : v;  // strip cut as the host's 32 bit cut value
-        }
-    } else {
-        for (uint32_t i = 0; i < a.count; i++) src[i] = a.start + i;
-    }
-    std::vector<uint32_t>& out = index_out_;
-    out.clear();
-    switch (a.prim) {
-        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
-        case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
-        case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
-        case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
-        case kPrimLineLoop:
-            topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
-            if (!src.empty()) src.push_back(src[0]);
-            break;
-        case kPrimTriangleFan:
-            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            for (uint32_t i = 1; i + 1 < src.size(); i++) out.insert(out.end(), {src[0], src[i], src[i + 1]});
-            break;
-        case kPrimQuadList:
-            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            for (uint32_t i = 0; i + 3 < src.size(); i += 4) {
-                out.insert(out.end(), {src[i], src[i + 1], src[i + 2], src[i], src[i + 2], src[i + 3]});
-            }
-            break;
-        case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; break;
-        default:
-            static bool logged = false;
-            if (!std::exchange(logged, true)) LOGR("D3D12: primitive type %u left out", a.prim);
-            return false;
-    }
-    const std::vector<uint32_t>& list = out.empty() ? src : out;
+    const std::vector<uint32_t>& list = ListIndices(a, topo, min, max, index_src_, index_out_);
     count = uint32_t(list.size());
     if (!count) return false;
-    min = UINT32_MAX;
-    max = 0;
-    for (uint32_t v : list) {
-        if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
-        min = std::min(min, v);
-        max = std::max(max, v);
-    }
-    if (min > max) return false;
     Alloc ib = Upload(list.size() * 4, 4);
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
     D3D12_INDEX_BUFFER_VIEW v{ib.gpu, UINT(list.size() * 4), DXGI_FORMAT_R32_UINT};
@@ -3860,7 +3476,7 @@ void D3D12Backend::Clear(const State& s, uint32_t flags, const float color[4], f
     };
     for (uint32_t i = 0; i < 4; i++) {
         if (!(flags >> i & 1)) continue;
-        Surface sf = ColorSurface(s, i);
+        Surface sf = SurfaceOf(s, i);
         uint64_t key = 0;
         if (!TargetKeyOf(sf, false, width, key)) continue;
         if (targets_.count(key)) {
@@ -6592,7 +6208,7 @@ void D3D12Backend::CapFinite(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, 
 // Queries
 
 void D3D12Backend::LeftOut() {
-    NoteLeftOut();  // diag
+    fcip::g_left_out++;
     if (!open_queries_) return;
     for (Query& q : queries_) q.missed = q.missed || q.open;
 }

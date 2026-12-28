@@ -23,6 +23,7 @@
 #include "kernel/memory.h"
 #include "leveleditor/guest.h"
 #include "leveleditor/mode.h"
+#include "leveleditor/node_edit.h"
 #include "leveleditor/picking.h"
 #include "leveleditor/undo.h"
 #include "xdk/hle.h"
@@ -105,40 +106,18 @@ uint32_t ValueText(const std::string& text) { return WriteText(g_scratch + kScra
 
 std::string Tag(uint32_t node) { return GuestString(node + kNodeTag); }
 
-std::vector<XmlAttribute> Attributes(uint32_t node) {
-    std::vector<XmlAttribute> out;
-    for (uint32_t a = R32(node + kNodeAttrFirst); a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
-        out.push_back({GuestString(a + kAttrKey), GuestString(a + kAttrValue)});
-    }
-    return out;
-}
-
-std::string Attr(uint32_t node, const char* key) {
-    for (const XmlAttribute& a : Attributes(node)) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
-float FloatAttr(uint32_t node, const char* key) { return std::strtof(Attr(node, key).c_str(), nullptr); }
+float FloatAttr(uint32_t node, const char* key) { return std::strtof(XmlValue(node, key).c_str(), nullptr); }
 
 bool Vec3Attr(uint32_t node, const char* key, float out[3]) {
-    return std::sscanf(Attr(node, key).c_str(), "%f,%f,%f", &out[0], &out[1], &out[2]) == 3;
+    return std::sscanf(XmlValue(node, key).c_str(), "%f,%f,%f", &out[0], &out[1], &out[2]) == 3;
 }
 
-uint32_t ChildTagged(uint32_t node, const char* tag) {
-    for (uint32_t i = 0; node && i < ChildCount(node); i++) {
-        if (Tag(ChildAt(node, i)) == tag) return ChildAt(node, i);
-    }
-    return 0;
-}
-
-uint32_t MissionNode() { return ChildTagged(g_root, "Mission"); }
+uint32_t MissionNode() { return XmlChild(g_root, "Mission"); }
 
 void ReadElements(uint32_t node, const XmlElement& at, std::vector<XmlElement>& out) {
     XmlElement e = at;
     e.tag = Tag(node);
-    e.attributes = Attributes(node);
+    e.attributes = XmlAttributes(node);
     out.push_back(e);
     for (uint32_t i = 0; i < ChildCount(node); i++) {
         XmlElement child{at.depth + 1, at.path, {}, {}};
@@ -148,7 +127,7 @@ void ReadElements(uint32_t node, const XmlElement& at, std::vector<XmlElement>& 
 }
 
 void ReadTrack(uint32_t track, std::vector<int> path, MovieNode& out) {
-    int param = std::atoi(Attr(track, "ParamId").c_str());
+    int param = std::atoi(XmlValue(track, "ParamId").c_str());
     for (uint32_t i = 0; i < ChildCount(track); i++) {
         uint32_t key = ChildAt(track, i);
         float time = FloatAttr(key, "time");
@@ -158,14 +137,14 @@ void ReadTrack(uint32_t track, std::vector<int> path, MovieNode& out) {
         if (param != kTrackEvents) continue;
         char text[32];
         std::snprintf(text, sizeof(text), "%gs ", time);
-        out.events.push_back(text + Attr(key, "event"));
+        out.events.push_back(text + XmlValue(key, "event"));
     }
 }
 
 Sequence ReadSequence(uint32_t node, const std::unordered_map<std::string, NodeInfo>& infos) {
     Sequence s;
     s.node = node;
-    s.name = Attr(node, "Name");
+    s.name = XmlValue(node, "Name");
     s.start_time = FloatAttr(node, "StartTime");
     s.end_time = FloatAttr(node, "EndTime");
     ReadElements(node, XmlElement{}, s.elements);
@@ -179,7 +158,7 @@ Sequence ReadSequence(uint32_t node, const std::unordered_map<std::string, NodeI
     for (uint32_t i = 0; nodes && i < ChildCount(nodes); i++) {
         uint32_t child = ChildAt(nodes, i);
         MovieNode n;
-        n.id = Attr(child, "Id");
+        n.id = XmlValue(child, "Id");
         auto info = infos.find(n.id);
         if (info != infos.end()) n.name = info->second.name;
         for (uint32_t t = 0; t < ChildCount(child); t++) {
@@ -193,7 +172,7 @@ Sequence ReadSequence(uint32_t node, const std::unordered_map<std::string, NodeI
         s.nodes.push_back(std::move(n));
     }
     if (!s.has_start && nodes && ChildCount(nodes)) {
-        auto info = infos.find(Attr(ChildAt(nodes, 0), "Id"));
+        auto info = infos.find(XmlValue(ChildAt(nodes, 0), "Id"));
         if (info != infos.end()) std::copy(info->second.pos, info->second.pos + 3, s.start);
         s.has_start = info != infos.end();
     }
@@ -204,14 +183,14 @@ Sequence ReadSequence(uint32_t node, const std::unordered_map<std::string, NodeI
 Movie ReadMovie() {
     Movie movie;
     uint32_t mission = MissionNode();
-    uint32_t node_data = ChildTagged(mission, "NodeData");
-    uint32_t sequence_data = ChildTagged(mission, "SequenceData");
+    uint32_t node_data = XmlChild(mission, "NodeData");
+    uint32_t sequence_data = XmlChild(mission, "SequenceData");
     std::unordered_map<std::string, NodeInfo> infos;
     for (uint32_t i = 0; node_data && i < ChildCount(node_data); i++) {
         uint32_t node = ChildAt(node_data, i);
-        NodeInfo info{Attr(node, "Name"), Attr(node, "EntityId"), {}};
+        NodeInfo info{XmlValue(node, "Name"), XmlValue(node, "EntityId"), {}};
         Vec3Attr(node, "Pos", info.pos);
-        infos[Attr(node, "Id")] = info;
+        infos[XmlValue(node, "Id")] = info;
     }
     for (uint32_t i = 0; sequence_data && i < ChildCount(sequence_data); i++) {
         movie.push_back(ReadSequence(ChildAt(sequence_data, i), infos));
@@ -243,10 +222,6 @@ void KeepMovie(PPCContext& ctx, const std::string& path) {
 }
 
 // Preview, editor thread
-
-void ReadVec(uint32_t at, float out[3]) {
-    for (uint32_t i = 0; i < 3; i++) out[i] = GF(at + i * 4);
-}
 
 uint32_t WriteVec(const float v[3]) {
     for (uint32_t i = 0; i < 3; i++) {
@@ -368,30 +343,6 @@ void Queue(Edit edit) {
     g_edits.push_back(std::move(edit));
 }
 
-void SetAttr(PPCContext& ctx, uint32_t node, const std::string& key, const std::string& value) {
-    CallGuest(ctx, Method(node, kNodeSetAttr), {node, KeyText(key), ValueText(value)});
-}
-
-uint32_t NewChild(PPCContext& ctx, uint32_t parent, const std::string& tag) {
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, Method(parent, kNodeNewChild), {g_scratch + kScratchRef, parent, KeyText(tag)});
-    uint32_t child = R32(g_scratch + kScratchRef);
-    if (child) CallGuest(ctx, Method(child, kNodeRelease), {child});
-    return child;
-}
-
-void RemoveChild(PPCContext& ctx, uint32_t parent, uint32_t child) {
-    CallGuest(ctx, Method(child, kNodeAddRef), {child});
-    W32(g_scratch + kScratchRef, child);
-    CallGuest(ctx, Method(parent, kNodeRemoveChild), {parent, g_scratch + kScratchRef});
-}
-
-uint32_t Clone(PPCContext& ctx, uint32_t node) {
-    W32(g_scratch + kScratchRef, 0);
-    CallGuest(ctx, Method(node, kNodeClone), {g_scratch + kScratchRef, node});
-    return R32(g_scratch + kScratchRef);
-}
-
 // the movie system reads the kept mission again, as the level's load did
 void Reload(PPCContext& ctx) {
     Restore(ctx);
@@ -405,7 +356,7 @@ void Reload(PPCContext& ctx) {
     Publish(ReadMovie());
 }
 
-uint32_t SequenceData() { return ChildTagged(MissionNode(), "SequenceData"); }
+uint32_t SequenceData() { return XmlChild(MissionNode(), "SequenceData"); }
 
 bool IsSequence(uint32_t node) {
     uint32_t data = SequenceData();
@@ -419,7 +370,7 @@ bool IsSequence(uint32_t node) {
 void QueueOn(uint32_t sequence, std::string what, std::function<void(PPCContext&)> edit) {
     Queue([=](PPCContext& ctx) {
         if (!IsSequence(sequence)) return;
-        uint32_t before = Clone(ctx, sequence);
+        uint32_t before = CloneXml(ctx, sequence);
         edit(ctx);
         Reload(ctx);
         NoteMapChanged();
@@ -430,22 +381,22 @@ void QueueOn(uint32_t sequence, std::string what, std::function<void(PPCContext&
             Reload(ctx);
         };
         auto forget = [before](PPCContext& ctx) { Release(ctx, before); };
-        PushUndo(ctx, what + " in " + Attr(sequence, "Name"), undo, forget);
+        PushUndo(ctx, what + " in " + XmlValue(sequence, "Name"), undo, forget);
     });
 }
 
 // the NodeData node moving the entity, made when the mission has none
 std::string NodeIdFor(PPCContext& ctx, uint32_t entity) {
-    uint32_t node_data = ChildTagged(MissionNode(), "NodeData");
-    if (!node_data) node_data = NewChild(ctx, MissionNode(), "NodeData");
+    uint32_t node_data = XmlChild(MissionNode(), "NodeData");
+    if (!node_data) node_data = AddXmlChild(ctx, MissionNode(), "NodeData");
     std::string entity_id = std::to_string(R32(entity + kEntityId));
     for (uint32_t i = 0; i < ChildCount(node_data); i++) {
-        if (Attr(ChildAt(node_data, i), "EntityId") == entity_id) return Attr(ChildAt(node_data, i), "Id");
+        if (XmlValue(ChildAt(node_data, i), "EntityId") == entity_id) return XmlValue(ChildAt(node_data, i), "Id");
     }
     // the campaign's ids are random 32 bit numbers
     static std::mt19937 random{std::random_device{}()};
     std::string id = std::to_string(int32_t(random()));
-    uint32_t info = NewChild(ctx, node_data, "Node");
+    uint32_t info = AddXmlChild(ctx, node_data, "Node");
     float pos[3] = {};
     if (uint32_t at = uint32_t(CallGuest(ctx, Method(entity, kEntityPosition), {entity, 1}))) ReadVec(at, pos);
     char text[96];
@@ -454,7 +405,7 @@ std::string NodeIdFor(PPCContext& ctx, uint32_t entity) {
                                                           {"Name", GuestString(entity + kEntityName)},
                                                           {"EntityId", entity_id}, {"Pos", text},
                                                           {"Rotate", "1,0,0,0"}, {"Scale", "1,1,1"}}) {
-        SetAttr(ctx, info, a.key, a.value);
+        SetXmlValue(ctx, info, a.key, a.value);
     }
     return id;
 }
@@ -462,14 +413,14 @@ std::string NodeIdFor(PPCContext& ctx, uint32_t entity) {
 void ApplyAddEntity(PPCContext& ctx, uint32_t sequence, uint32_t entity_id) {
     uint32_t entity = EntityOfId(entity_id);
     if (!entity) return;
-    uint32_t nodes = ChildTagged(sequence, "Nodes");
-    if (!nodes) nodes = NewChild(ctx, sequence, "Nodes");
-    uint32_t node = NewChild(ctx, nodes, "Node");
-    SetAttr(ctx, node, "Id", NodeIdFor(ctx, entity));
+    uint32_t nodes = XmlChild(sequence, "Nodes");
+    if (!nodes) nodes = AddXmlChild(ctx, sequence, "Nodes");
+    uint32_t node = AddXmlChild(ctx, nodes, "Node");
+    SetXmlValue(ctx, node, "Id", NodeIdFor(ctx, entity));
     for (int param : {kTrackPosition, kTrackRotation}) {
-        uint32_t track = NewChild(ctx, node, "Track");
-        SetAttr(ctx, track, "ParamId", std::to_string(param));
-        SetAttr(ctx, track, "Flags", "0");
+        uint32_t track = AddXmlChild(ctx, node, "Track");
+        SetXmlValue(ctx, track, "ParamId", std::to_string(param));
+        SetXmlValue(ctx, track, "Flags", "0");
     }
 }
 
@@ -499,7 +450,7 @@ void UpdateSequences(PPCContext& ctx) {
 
 void SetMovieAttribute(uint32_t sequence, std::vector<int> path, std::string key, std::string value) {
     QueueOn(sequence, "Set " + key, [=](PPCContext& ctx) {
-        if (uint32_t node = FindNode(sequence, path)) SetAttr(ctx, node, key, value);
+        if (uint32_t node = FindNode(sequence, path)) SetXmlValue(ctx, node, key, value);
     });
 }
 
@@ -507,9 +458,9 @@ void AddMovieChild(uint32_t sequence, std::vector<int> path, std::string tag, st
                    int index) {
     QueueOn(sequence, "Add " + tag, [=](PPCContext& ctx) {
         uint32_t parent = FindNode(sequence, path);
-        uint32_t child = parent ? NewChild(ctx, parent, tag) : 0;
+        uint32_t child = parent ? AddXmlChild(ctx, parent, tag) : 0;
         if (!child) return;
-        for (const XmlAttribute& a : attributes) SetAttr(ctx, child, a.key, a.value);
+        for (const XmlAttribute& a : attributes) SetXmlValue(ctx, child, a.key, a.value);
         // moved back from last to index
         uint32_t first = R32(parent + kNodeChildFirst);
         for (uint32_t i = ChildCount(parent) - 1; index >= 0 && i > uint32_t(index); i--) {
@@ -525,7 +476,7 @@ void RemoveMovieChild(uint32_t sequence, std::vector<int> path) {
         std::vector<int> parent_path = path;
         parent_path.pop_back();
         uint32_t parent = FindNode(sequence, parent_path);
-        if (child && parent && child != sequence) RemoveChild(ctx, parent, child);
+        if (child && parent && child != sequence) RemoveXmlChild(ctx, parent, child);
     });
 }
 
@@ -536,18 +487,18 @@ void AddSequenceEntity(uint32_t sequence, uint32_t entity_id) {
 void AddSequence(std::string name) {
     Queue([=](PPCContext& ctx) {
         uint32_t data = SequenceData();
-        if (!data && MissionNode()) data = NewChild(ctx, MissionNode(), "SequenceData");
-        uint32_t sequence = data ? NewChild(ctx, data, "Sequence") : 0;
+        if (!data && MissionNode()) data = AddXmlChild(ctx, MissionNode(), "SequenceData");
+        uint32_t sequence = data ? AddXmlChild(ctx, data, "Sequence") : 0;
         if (!sequence) return;
         for (const XmlAttribute& a : std::vector<XmlAttribute>{{"Name", name}, {"Flags", "0"}, {"StartTime", "0"},
                                                               {"EndTime", "10"}}) {
-            SetAttr(ctx, sequence, a.key, a.value);
+            SetXmlValue(ctx, sequence, a.key, a.value);
         }
-        NewChild(ctx, sequence, "Nodes");
+        AddXmlChild(ctx, sequence, "Nodes");
         Reload(ctx);
         NoteMapChanged();
         PushUndo(ctx, "Add sequence " + name, [sequence](PPCContext& ctx) {
-            if (IsSequence(sequence)) RemoveChild(ctx, SequenceData(), sequence);
+            if (IsSequence(sequence)) RemoveXmlChild(ctx, SequenceData(), sequence);
             Reload(ctx);
         });
     });
@@ -556,9 +507,9 @@ void AddSequence(std::string name) {
 void RemoveSequence(uint32_t sequence) {
     Queue([=](PPCContext& ctx) {
         if (!IsSequence(sequence)) return;
-        std::string name = Attr(sequence, "Name");
+        std::string name = XmlValue(sequence, "Name");
         CallGuest(ctx, Method(sequence, kNodeAddRef), {sequence});
-        RemoveChild(ctx, SequenceData(), sequence);
+        RemoveXmlChild(ctx, SequenceData(), sequence);
         Reload(ctx);
         NoteMapChanged();
         auto undo = [sequence](PPCContext& ctx) {

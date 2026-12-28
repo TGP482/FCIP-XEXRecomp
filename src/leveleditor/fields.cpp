@@ -12,6 +12,7 @@
 
 #include <imgui.h>
 
+#include "common/panel_colors.h"
 #include "leveleditor/property_lists.h"
 
 namespace {
@@ -125,6 +126,20 @@ std::string ExtensionOf(const std::string& path) {
 }
 
 }  // namespace
+
+void fcip::editor::Heading(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, fcip::kHeading);
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+}
+
+void fcip::editor::Row(const char* label, float width) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(ImGui::GetFontSize() * width);
+    ImGui::SetNextItemWidth(-1);
+}
 
 fcip::editor::FieldKind fcip::editor::KindOfKey(const std::string& key) {
     if (key.rfind("clr", 0) == 0) return FieldKind::Colour;

@@ -36,13 +36,16 @@ struct AiObject {
     std::vector<XmlElement> elements;
 };
 
-// the object's own attribute, empty when it has none
-inline std::string AttributeOf(const AiObject& o, const char* key) {
-    for (const XmlAttribute& a : o.elements.front().attributes) {
+// an attribute's value, empty when there is none
+inline std::string Find(const std::vector<XmlAttribute>& attributes, const std::string& key) {
+    for (const XmlAttribute& a : attributes) {
         if (a.key == key) return a.value;
     }
     return {};
 }
+
+// the object's own attribute
+inline std::string AttributeOf(const AiObject& o, const char* key) { return Find(o.elements.front().attributes, key); }
 struct AiObjects {
     uint32_t generation = 0;
     bool kept = false;  // a mission is kept, so objects can be added

@@ -14,7 +14,6 @@
 #include <functional>
 #include <map>
 #include <mutex>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -26,6 +25,7 @@
 #include "leveleditor/fields.h"
 #include "leveleditor/guest.h"
 #include "leveleditor/mission.h"
+#include "leveleditor/node_edit.h"
 #include "leveleditor/property_lists.h"
 #include "leveleditor/undo.h"
 #include "xdk/hle.h"
@@ -160,13 +160,7 @@ constexpr Field kFields[] = {
     {"Lighting", "ShadowIntensity", Kind::Float},
 };
 
-// guest scratch: two texts, then the XmlNodeRef the loader takes
-constexpr uint32_t kScratchKey = 0x000;
-constexpr uint32_t kScratchKeyBytes = 0x40;
-constexpr uint32_t kScratchValue = 0x040;
-constexpr uint32_t kScratchValueBytes = 0x100;
-constexpr uint32_t kScratchRef = 0x140;
-constexpr uint32_t kScratchBytes = 0x144;
+constexpr uint32_t kScratchBytes = 4;  // guest scratch: the XmlNodeRef the loader takes
 
 constexpr float kPi = 3.14159265f;
 
@@ -207,35 +201,12 @@ bool EnsureScratch() {
     return g_scratch != 0;
 }
 
-std::vector<XmlAttribute> Attributes(uint32_t node) {
-    std::vector<XmlAttribute> out;
-    if (!node) return out;
-    for (uint32_t a = R32(node + kNodeAttrFirst); a && a < R32(node + kNodeAttrLast); a += kAttrBytes) {
-        out.push_back({GuestString(a + kAttrKey), GuestString(a + kAttrValue)});
-    }
-    return out;
-}
-
-std::string Find(const std::vector<XmlAttribute>& attributes, const std::string& key) {
-    for (const XmlAttribute& a : attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
-uint32_t ChildTagged(uint32_t node, const std::string& tag) {
-    for (uint32_t i = 0; node && i < ChildCount(node); i++) {
-        if (GuestString(ChildAt(node, i) + kNodeTag) == tag) return ChildAt(node, i);
-    }
-    return 0;
-}
-
-uint32_t EnvironmentNode() { return ChildTagged(KeptMission(), kEnvironment); }
+uint32_t EnvironmentNode() { return XmlChild(KeptMission(), kEnvironment); }
 
 // the engine loads the mission's environment again
 void Reload(PPCContext& ctx) {
-    W32(g_scratch + kScratchRef, KeptMission());
-    CallGuest(ctx, SYM_Environment_Load, {R32(SYM_C3DEngine_pointer), g_scratch + kScratchRef});
+    W32(g_scratch, KeptMission());
+    CallGuest(ctx, SYM_Environment_Load, {R32(SYM_C3DEngine_pointer), g_scratch});
 }
 
 // values set together, the environment loaded again; one step of undo
@@ -244,12 +215,10 @@ void SetValues(PPCContext& ctx, const std::vector<Value>& values, bool undoable)
     if (!environment) return;
     std::vector<Value> old;
     for (const Value& v : values) {
-        uint32_t node = ChildTagged(environment, v.node);
+        uint32_t node = XmlChild(environment, v.node);
         if (!node) continue;
-        old.push_back({v.node, v.key, Find(Attributes(node), v.key)});
-        uint32_t key = WriteText(g_scratch + kScratchKey, v.key, kScratchKeyBytes);
-        uint32_t text = WriteText(g_scratch + kScratchValue, v.value, kScratchValueBytes);
-        CallGuest(ctx, Method(node, kNodeSetAttr), {node, key, text});
+        old.push_back({v.node, v.key, XmlValue(node, v.key)});
+        SetXmlValue(ctx, node, v.key, v.value);
     }
     if (old.empty()) return;
     Reload(ctx);
@@ -266,7 +235,7 @@ Snapshot ReadEnvironment() {
     s.kept = environment != 0;
     for (uint32_t i = 0; environment && i < ChildCount(environment); i++) {
         uint32_t node = ChildAt(environment, i);
-        s.nodes[GuestString(node + kNodeTag)] = Attributes(node);
+        s.nodes[GuestString(node + kNodeTag)] = XmlAttributes(node);
     }
     return s;
 }
@@ -283,13 +252,6 @@ std::string ValueOf(const std::string& node, const std::string& key) {
     return found == g_view.nodes.end() ? std::string() : Find(found->second, key);
 }
 
-void Row(const char* label) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(ImGui::GetFontSize() * 13);
-    ImGui::SetNextItemWidth(-1);
-}
-
 FieldKind FieldKindOf(Kind kind) {
     switch (kind) {
         case Kind::Bool: return FieldKind::Bool;
@@ -302,7 +264,7 @@ FieldKind FieldKindOf(Kind kind) {
 }
 
 void DrawFieldRow(const Field& f) {
-    Row(f.key);
+    Row(f.key, 13);
     std::string value = ValueOf(f.node, f.key);
     std::string edited;
     bool done = false;
@@ -352,19 +314,19 @@ void DrawSun() {
     if (!ImGui::CollapsingHeader("Sun and Time of Day", ImGuiTreeNodeFlags_DefaultOpen)) return;
     Sun s = ReadSun();
     std::string edited;
-    Row("Rotation");
+    Row("Rotation", 13);
     if (DrawField("rotation", FieldKind::Float, Number(s.rotation), edited)) {
         s.rotation = std::fmod(std::fmod(std::strtof(edited.c_str(), nullptr), 360.0f) + 360.0f, 360.0f);
         QueueSun(s);
     }
-    Row("Height");
+    Row("Height", 13);
     if (DrawField("height", FieldKind::Float, Number(s.height), edited)) {
         bool linked = s.height == s.render_height;
         s.height = std::clamp(std::strtof(edited.c_str(), nullptr), 0.0f, 100.0f);
         if (linked) s.render_height = s.height;
         QueueSun(s);
     }
-    Row("Render Height");
+    Row("Render Height", 13);
     if (DrawField("render", FieldKind::Float, Number(s.render_height), edited)) {
         s.render_height = std::clamp(std::strtof(edited.c_str(), nullptr), 0.0f, 100.0f);
         QueueSun(s);

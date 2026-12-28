@@ -8,8 +8,6 @@
 #include "common/render_pass.h"
 #include "common/settings.h"
 #include "core/log.h"
-#include "d3d/shader_archive.h"
-#include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 
 namespace gpu {
@@ -55,40 +53,62 @@ void WaitBuilt(std::atomic<bool>& building) {
     building.wait(true, std::memory_order_acquire);
 }
 
-// diag
-namespace {
-uint32_t g_left_out = 0;
-uint32_t g_waits[2] = {};  // shaders, pipelines
-double g_wait_ms[2] = {};
-double g_longest_ms = 0;
-
-void LogDraws() {
-    static auto last = std::chrono::steady_clock::now();
-    auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::seconds(1)) return;
-    last = now;
-    const char* const kNames[] = {"menus", "async", "whole"};
-    LOGR("async: %u draws left out, %u shader waits %.0f ms, %u pipeline waits %.0f ms, longest %.0f ms, draws %s, "
-         "archive %d%%", g_left_out, g_waits[0], g_wait_ms[0], g_waits[1], g_wait_ms[1], g_longest_ms,
-         kNames[size_t(fcip::g_draws.load())], d3d::ShaderArchiveDone());
-    g_left_out = 0;
-    g_waits[0] = g_waits[1] = 0;
-    g_wait_ms[0] = g_wait_ms[1] = g_longest_ms = 0;
-}
-}  // namespace
-
-void NoteLeftOut() {
-    fcip::g_left_out++;
-    g_left_out++;
-    LogDraws();
-}
-
-WaitDiag::~WaitDiag() {
-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    g_waits[pipeline]++;
-    g_wait_ms[pipeline] += ms;
-    g_longest_ms = std::max(g_longest_ms, ms);
-    LogDraws();
+const std::vector<uint32_t>& ListIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo, uint32_t& min, uint32_t& max,
+                                         std::vector<uint32_t>& src, std::vector<uint32_t>& out) {
+    src.resize(a.count);
+    if (a.indices && a.index32) {
+        std::memcpy(src.data(), a.indices, size_t(a.count) * 4);
+        xenos::SwapEndian(reinterpret_cast<uint8_t*>(src.data()), size_t(a.count) * 4, xenos::Endian(a.index_endian));
+    } else if (a.indices) {
+        // of the swaps only 8 in 16 stays within a 16 bit index
+        bool swap = xenos::Endian(a.index_endian) == xenos::Endian::Swap8In16;
+        for (uint32_t i = 0; i < a.count; i++) {
+            uint16_t v;
+            std::memcpy(&v, a.indices + i * 2, 2);
+            if (swap) v = __builtin_bswap16(v);
+            src[i] = v == 0xFFFF ? 0xFFFFFFFF : v;  // strip cut as the host's 32 bit cut value
+        }
+    } else {
+        for (uint32_t i = 0; i < a.count; i++) src[i] = a.start + i;
+    }
+    out.clear();
+    switch (a.prim) {
+        case kPrimPointList: topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+        case kPrimLineList: topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
+        case kPrimLineStrip: topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
+        case kPrimTriangleStrip: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
+        case kPrimLineLoop:
+            topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+            if (!src.empty()) src.push_back(src[0]);
+            break;
+        case kPrimTriangleFan:
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            for (uint32_t i = 1; i + 1 < src.size(); i++) out.insert(out.end(), {src[0], src[i], src[i + 1]});
+            break;
+        case kPrimQuadList:
+            topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            for (uint32_t i = 0; i + 3 < src.size(); i += 4) {
+                out.insert(out.end(), {src[i], src[i + 1], src[i + 2], src[i], src[i + 2], src[i + 3]});
+            }
+            break;
+        case kPrimTriangleList: topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST; break;
+        default:
+            static bool logged = false;
+            if (!std::exchange(logged, true)) LOGR("draw of primitive type %u left out", a.prim);
+            src.clear();
+            return src;
+    }
+    const std::vector<uint32_t>& list = out.empty() ? src : out;
+    min = UINT32_MAX;
+    max = 0;
+    for (uint32_t v : list) {
+        if (v == 0xFFFF || v == 0xFFFFFFFF) continue;  // strip cuts
+        min = std::min(min, v);
+        max = std::max(max, v);
+    }
+    if (min <= max) return list;
+    out.clear();
+    return out;
 }
 
 uint8_t FogMode(uint32_t blend_control) {

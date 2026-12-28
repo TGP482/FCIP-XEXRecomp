@@ -1,6 +1,8 @@
 // the level editor's view: what the game uses to run a level, drawn over the frame while editing (logic_markers.cpp)
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +31,11 @@ enum ViewCategory : int {
 const char* ViewCategoryName(int category);
 // window thread, the View menu's toggles
 inline bool g_view_shown[kViewCategoryCount] = {true, true, true, true, true, true, true, true, false, false};
+
+template <size_t N>
+bool IsOneOf(const std::string& text, const char* const (&list)[N]) {
+    return std::find(std::begin(list), std::end(list), text) != std::end(list);
+}
 
 // an entity as the last editing frame left it
 struct ViewEntity {

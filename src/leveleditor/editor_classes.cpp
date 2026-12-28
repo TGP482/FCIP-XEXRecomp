@@ -31,11 +31,6 @@ constexpr uint8_t kNoEditorObject = 0x80;
 
 thread_local bool t_allow = false;  // the class check says yes while set
 
-std::string ClassOf(PPCContext& ctx, uint32_t entity) {
-    uint32_t cls = uint32_t(CallGuest(ctx, Method(entity, kEntityClassName), {entity}));
-    return cls ? ReadCString(cls) : std::string();
-}
-
 bool IsKept(const std::string& cls) {
     return std::find(std::begin(kKeptClasses), std::end(kKeptClasses), cls) != std::end(kKeptClasses);
 }

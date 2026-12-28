@@ -42,14 +42,6 @@ constexpr ImU32 kObjectiveColour = IM_COL32(255, 255, 255, 255);
 constexpr ImU32 kPickupColour = IM_COL32(170, 230, 255, 255);
 constexpr ImU32 kSecretColour = IM_COL32(255, 215, 0, 255);
 
-template <size_t N>
-bool IsOneOf(const std::string& text, const char* const (&list)[N]) {
-    for (const char* item : list) {
-        if (text == item) return true;
-    }
-    return false;
-}
-
 const BoxClass* BoxClassOf(const std::string& cls) {
     for (const BoxClass& b : kBoxClasses) {
         if (cls == b.cls) return &b;

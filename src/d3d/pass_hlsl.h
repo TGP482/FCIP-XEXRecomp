@@ -1134,4 +1134,84 @@ float4 blit(O i) : SV_Target {
 }
 )";
 
+// the Direct3D 11 and Vulkan passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's
+// rect, by sample when multisampled, then a colour matrix in blind with swz.y; blit samples with taps per axis, gamma
+// encoding when asked; clear_depth writes p.colour.x as depth
+inline constexpr char kPassHlsl[] = R"(
+cbuffer P : register(b0) { float4 rect; float4 opts; uint4 swz; float4 colour; float4 blind[3]; };
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    float2 t = float2(id & 1, id >> 1);
+    o.p = float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1);
+    o.uv = rect.xy + t * rect.zw;
+    return o;
+}
+float4 Swizzle(float4 v) {
+    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
+    uint m = swz.x;
+    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
+}
+#if MS
+Texture2DMS<float4> img : register(t0);
+#else
+Texture2D<float4> img : register(t0);
+SamplerState ls : register(s0);
+#endif
+#if FILTER
+// the title's gamma ramp, read between its 256 entries
+Texture2D<float4> ramp : register(t1);
+float3 Ramp(float3 c) {
+    float3 u = (saturate(c) * 255 + 0.5) / 256;
+    float r = ramp.SampleLevel(ls, float2(u.r, 0.5), 0).r;
+    float g = ramp.SampleLevel(ls, float2(u.g, 0.5), 0).g;
+    float b = ramp.SampleLevel(ls, float2(u.b, 0.5), 0).b;
+    return float3(r, g, b);
+}
+#endif
+float4 resolve(O i) : SV_Target {
+    int2 at = int2(i.uv);
+#if MS
+    float4 c = 0;
+    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+    c /= opts.x;
+#elif FILTER
+    float2 size;
+    img.GetDimensions(size.x, size.y);
+    float4 c = img.SampleLevel(ls, i.uv / size, 0);
+#else
+    float4 c = img.Load(int3(at, 0));
+#endif
+    c = opts.y != 0 ? c.xxxx : c;
+    c.rgb *= opts.z != 0 ? opts.z : 1;
+    c *= opts.w != 0 ? opts.w : 1;
+    c = Swizzle(c);
+#if FILTER
+    if (swz.z != 0) c.rgb = Ramp(c.rgb);
+#endif
+    // the matrix applies to linear colour
+    if (swz.y != 0) {
+        float3x3 m = float3x3(blind[0].xyz, blind[1].xyz, blind[2].xyz);
+        c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
+    }
+    return c;
+}
+#if !MS
+float4 blit(O i) : SV_Target {
+    int n = max(int(opts.z), 1);
+    float2 px = fwidth(i.uv);
+    float4 c = 0;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
+    c /= n * n;
+    c.rgb *= opts.w;
+    float3 l = saturate(c.rgb);
+    if (opts.x > 0) c.rgb = lerp(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, step(l, 0.0031308));
+    return float4(c.rgb, opts.y > 0 ? c.a : 1);
+}
+#endif
+float clear_depth(O i) : SV_Depth { return colour.x; }
+)";
+
+
 }  // namespace gpu

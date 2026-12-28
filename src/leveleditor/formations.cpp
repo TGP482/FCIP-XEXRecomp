@@ -259,27 +259,6 @@ void CreateTemplate(std::string name) {
 
 // Panel, window thread
 
-std::string Find(const std::vector<XmlAttribute>& attributes, const char* key) {
-    for (const XmlAttribute& a : attributes) {
-        if (a.key == key) return a.value;
-    }
-    return {};
-}
-
-void Heading(const char* text) {
-    ImGui::PushStyleColor(ImGuiCol_Text, fcip::kHeading);
-    ImGui::TextUnformatted(text);
-    ImGui::PopStyleColor();
-    ImGui::Separator();
-}
-
-void Row(const char* label) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(ImGui::GetFontSize() * 13);
-    ImGui::SetNextItemWidth(-1);
-}
-
 const Template* TemplateNamed(const std::string& name) {
     for (const Template& t : g_view.templates) {
         if (Find(t.attributes, kName) == name) return &t;
@@ -335,13 +314,13 @@ void DrawFormation(const Formation& f) {
     std::string name = Find(f.attributes, kName);
     if (!ImGui::CollapsingHeader(name.c_str())) return;
     ImGui::PushID(name.c_str());
-    Row(kTemplateName);
+    Row(kTemplateName, 13);
     std::string edited;
     if (NameCombo("##template", Find(f.attributes, kTemplateName), TemplateNames(), edited)) {
         SetFormationValue(name, kTemplateName, edited);
     }
     for (const Key& k : kFormationKeys) {
-        Row(k.key);
+        Row(k.key, 13);
         if (DrawField(k.key, k.kind, Find(f.attributes, k.key), edited)) SetFormationValue(name, k.key, edited);
     }
     DrawAnchors(name, f);
@@ -353,11 +332,11 @@ void DrawSlot(const std::string& name, int index, const std::vector<XmlAttribute
     std::string title = "Slot " + Find(slot, kId);
     if (!ImGui::TreeNode(title.c_str())) return;
     std::string edited;
-    Row(kRole);
+    Row(kRole, 13);
     std::vector<std::string> roles(std::begin(kRoles), std::end(kRoles));
     if (DrawChoice(kRole, roles, Find(slot, kRole), edited)) SetSlotValue(name, index, kRole, edited);
     for (const Key& k : kSlotKeys) {
-        Row(k.key);
+        Row(k.key, 13);
         if (DrawField(k.key, k.kind, Find(slot, k.key), edited)) SetSlotValue(name, index, k.key, edited);
     }
     if (ImGui::SmallButton("Remove Slot")) RemoveSlot(name, index);
@@ -368,7 +347,7 @@ void DrawTemplate(const Template& t) {
     std::string name = Find(t.attributes, kName);
     if (!ImGui::CollapsingHeader(name.c_str())) return;
     ImGui::PushID(name.c_str());
-    Row(kType);
+    Row(kType, 13);
     std::string edited;
     if (DrawField(kType, FieldKind::Int, Find(t.attributes, kType), edited)) SetTemplateValue(name, kType, edited);
     int next = 0;

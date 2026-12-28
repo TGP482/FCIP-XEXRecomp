@@ -20,5 +20,9 @@ void SetEntityLinks(uint32_t entity_id, std::vector<Link> links);  // window thr
 // editor thread: an entity's Properties then PropertiesInstance as the editor saves them, a sub table's keys as
 // "Sub/key"
 std::vector<XmlAttribute> ReadProperties(PPCContext& ctx, uint32_t entity);
+// an anchor field (FirstAnchor1, OnPlayerSeenAnchor), not a group number (AnchorGroupID)
+inline bool IsAnchorKey(const std::string& key) {
+    return key.find("Anchor") != std::string::npos && key.find("ID") == std::string::npos;
+}
 
 }  // namespace fcip::editor

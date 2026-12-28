@@ -16,10 +16,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <utility>
 
 #include "app/app.h"
+#include "common/guest_memory.h"
 #include "common/gyro.h"
 #include "common/keys.h"
 #include "common/menu.h"
@@ -133,14 +133,6 @@ std::atomic<bool> g_scene_hid_hud{false};  // a mission script's HideHud, until 
 uint64_t NowMs() {
     auto since = std::chrono::steady_clock::now().time_since_epoch();
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(since).count());
-}
-
-bool GuestOk(uint32_t addr) { return addr >= 0x10000u && addr < 0xC0000000u; }
-
-void WF(uint32_t addr, float value) {
-    uint32_t raw;
-    std::memcpy(&raw, &value, 4);
-    W32(addr, raw);
 }
 
 bool Local(uint32_t player, uint32_t cmd) { return cmd && cmd == g_local_cmd && GuestOk(player); }
