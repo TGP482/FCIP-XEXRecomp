@@ -1013,6 +1013,33 @@ static void RestoreTicked(PPCContext& ctx, uint32_t world) {
     });
 }
 
+// A movie sequence places its boats and cars every frame and gives them the speed to its next frame, for the world's
+// step to carry them there. Only a tick steps, so each one threw them a console frame ahead and the next frame back,
+// like the boats jumping the ramp in Cliffs. They now stay where the movie puts them.
+
+static std::unordered_map<uint32_t, uint64_t> g_movie_bodies;  // the frame a movie last placed each
+
+// r29 = a rigid body or vehicle a movie just placed, about to get its speed
+void MoviePlacedBody(PPCContext& ctx, uint8_t*) { g_movie_bodies[uint32_t(ctx.r[29])] = g_frames; }
+
+// after a tick, before is where they were placed
+static void KeepMovieBodies(uint32_t world, const std::unordered_map<uint32_t, Sample>& before) {
+    std::erase_if(g_movie_bodies, [](const auto& entry) { return entry.second <= g_tick_frame_before; });
+    ForTickedEntities(world, [&before](uint32_t entity) {
+        auto movie = g_movie_bodies.find(entity);
+        auto placed = before.find(entity);
+        if (movie == g_movie_bodies.end() || movie->second != g_frames || placed == before.end()) return;
+        WriteBodyPose(entity, 0, placed->second.body[0]);
+        WF(entity + kEntityTimeOver, 0.0f);
+    });
+}
+
+// a movie placed it since the last tick and is done with it, so it blends on from there
+static bool MovieLetGo(uint32_t entity) {
+    auto movie = g_movie_bodies.find(entity);
+    return movie != g_movie_bodies.end() && movie->second != g_frames;
+}
+
 // tick is the time the world stepped, more than one console frame below 30 fps
 static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
                                                            const std::unordered_map<uint32_t, Sample>& before,
@@ -1026,7 +1053,7 @@ static std::unordered_map<uint32_t, TickedBody> TickBodies(uint32_t world,
         Sample after{ReadBody(entity), ReadWheels(entity), 0.0f, kTick};
         auto last = g_ticked.find(entity);
         bool known = last != g_ticked.end();
-        bool moved = known && start.body[0] != last->second.after.body[0];
+        bool moved = known && !MovieLetGo(entity) && start.body[0] != last->second.after.body[0];
         bool follows = known && !moved && !last->second.moved && last->second.before.body.size() == after.body.size();
         Sample older = start;
         if (follows) {
@@ -1528,7 +1555,10 @@ PPC_FUNC(GUEST(PhysicalWorld_TimeStep)) {
     }
     GUEST_ORIG(PhysicalWorld_TimeStep)(ctx, base);
     ShowLivingBodies(ctx, world, g_ai_tick > 0.0);
-    if (g_ai_tick > 0.0) g_ticked = TickBodies(world, before, float(g_ai_tick));
+    if (g_ai_tick > 0.0) {
+        KeepMovieBodies(world, before);
+        g_ticked = TickBodies(world, before, float(g_ai_tick));
+    }
     HideTimeOver(world);
     ShowTicked(ctx, world, float(g_ai_carry));
     ShowRagdolls(world);

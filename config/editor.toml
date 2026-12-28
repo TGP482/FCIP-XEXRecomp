@@ -443,6 +443,11 @@ at = 0x823A6324
 call = "MovieTime"
 regs = ["r31", "f0", "f31"]
 
+[[hook]]  # r29 = a rigid body or vehicle a movie sequence just placed
+at = 0x8251E9C4
+call = "MoviePlacedBody"
+regs = ["r29"]
+
 [[hook]]  # f0 = the time an AI's scripted animation ended, the same for one that loops below
 at = 0x822FA0F8
 call = "AnimationEndTime"
