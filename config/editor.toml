@@ -754,6 +754,11 @@ call = "ImageQuad"
 regs = ["r1"]
 
 # instruction hooks, defined in src/common/input.cpp
+[[hook]]  # r29 = what the use tracker says of X, r30 the entity in reach, r31 the player
+at = 0x8216BEE4
+call = "PlantOnPress"
+regs = ["r29", "r30", "r31"]
+
 [[hook]]  # r3 and r4 = the look stick's axes, f1 = their dead zone, before it is cut from each
 at = 0x8241410C
 call = "LookDeadZone"

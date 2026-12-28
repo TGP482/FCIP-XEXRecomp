@@ -78,6 +78,15 @@ constexpr uint32_t kInvFirst = 0x20;
 constexpr uint32_t kInvLast = 0x24;
 constexpr uint32_t kInvEntry = 0x10;
 constexpr uint32_t kEntrySlot = 0x08;
+constexpr uint32_t kInvAmmoFirst = 0x0C;  // 8 byte entries, name hash and count
+constexpr uint32_t kInvAmmoLast = 0x10;
+constexpr uint32_t kExplosive = 0xFFB4932F;  // the hash of "Explosive", the C-4
+
+constexpr uint32_t kEntityClass = 0xB0;  // u16, ids in the game's ClassRegistry.lua
+constexpr uint16_t kProximityTrigger = 104;
+constexpr uint16_t kPlaceableExplo = 107;
+constexpr uint32_t kUsePressed = 1;  // what a tracker says of its action
+constexpr uint32_t kUseHeld = 3;
 
 // CAimHelper: when the stick first reached full tilt, the turn speed ramping from it; 0 restarts at the base speed
 constexpr uint32_t kHelperYawSince = 0xBC;
@@ -712,6 +721,20 @@ PPC_FUNC(GUEST(CPlayer_ReloadUse)) {
     }
     GUEST_ORIG(CPlayer_ReloadUse)(ctx, base);
     if (reload) W32(cmd + kCmdActions, actions);
+}
+
+// r29 the use tracker's state, r30 the entity in reach, r31 the player. Most C-4 prompts say press, but only a hold
+// planted it, so with a charge in hand a press now counts as one.
+void PlantOnPress(PPCContext& ctx, uint8_t*) {
+    uint32_t entity = uint32_t(ctx.r[30]);
+    if (uint32_t(ctx.r[29]) != kUsePressed || !entity) return;
+    uint16_t id = R16(entity + kEntityClass);
+    if (id != kProximityTrigger && id != kPlaceableExplo) return;
+    uint32_t inv = R32(uint32_t(ctx.r[31]) + kPlayerInventory);
+    if (!GuestOk(inv)) return;
+    for (uint32_t ammo = R32(inv + kInvAmmoFirst); ammo < R32(inv + kInvAmmoLast); ammo += 8) {
+        if (R32(ammo) == kExplosive && int32_t(R32(ammo + 4)) > 0) ctx.r[29] = kUseHeld;
+    }
 }
 
 // (player, cmd): toggles the zoom every frame ZOOM_TOGGLE is set

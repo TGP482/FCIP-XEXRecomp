@@ -897,6 +897,12 @@ at = 0x82363754
 call = "ImageQuad"
 regs = ["r1"]
 
+# instruction hooks, defined in src/game/feral_vision.cpp
+[[hook]]  # r3 = the state flags of an object about to write its heat for feral vision, r26 its draw
+at = 0x82505C28
+call = "ColdObjectState"
+regs = ["r3", "r26"]
+
 # instruction hooks, defined in src/game/virtual_keyboard.cpp
 [[hook]]  # the virtual keyboard's accept, r31 the keyboard, before it calls its listener: closes or stays open
 at = 0x82171C78
@@ -930,6 +936,11 @@ on_true = 0x82228460
 regs = ["r10", "r27"]
 
 # instruction hooks, defined in src/common/input.cpp
+[[hook]]  # r29 = what the use tracker says of X, r30 the entity in reach, r31 the player
+at = 0x822665BC
+call = "PlantOnPress"
+regs = ["r29", "r30", "r31"]
+
 [[hook]]  # r3 and r4 = the look stick's axes, f1 = their dead zone, before it is cut from each
 at = 0x8231264C
 call = "LookDeadZone"
